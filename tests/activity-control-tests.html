@@ -1,0 +1,5 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Activity Control Fixtures</title></head>
+<body><h1>Activity Control Fixtures</h1><pre id="results">Running…</pre>
+<script>globalThis.MemberAudit = {};</script><script src="../facebook-rules.js"></script><script src="../classifier.js"></script><script src="activity-control-fixtures.js"></script>
+<script>const result=MemberAuditActivityControlFixtures.run();document.getElementById('results').textContent=JSON.stringify(result,null,2);document.body.dataset.passed=String(result.passed);</script>
+</body></html>

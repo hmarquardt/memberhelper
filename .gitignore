@@ -1,0 +1,31 @@
+# Operating-system and editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local logs and temporary files
+*.log
+*.tmp
+*.temp
+.cache/
+tmp/
+
+# Local secrets and signing material
+.env
+.env.*
+*.pem
+*.key
+*.crx
+
+# Member audit exports and copied diagnostics can contain private group data.
+facebook-group-audit-*.json
+member-audit-*.json
+audit-export*.json
+audit-exports/
+exports/
+diagnostic-report*.txt
+member-diagnostics*.txt
