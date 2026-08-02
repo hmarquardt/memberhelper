@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Element Provenance Fixtures</title>
+  <style>
+    body { font: 15px/1.45 system-ui, sans-serif; margin: 2rem; color: #17202a; }
+    h1 { margin-top: 0; }
+    #summary { font-size: 1.1rem; font-weight: 700; margin: 1rem 0; }
+    #summary.pass { color: #087f23; }
+    #summary.fail, #error { color: #b42318; }
+    #results { list-style: none; padding: 0; margin: 0; max-width: 900px; }
+    #results li { border: 1px solid #d0d5dd; border-radius: 6px; margin: .5rem 0; padding: .65rem .8rem; }
+    #results li.pass { border-left: 5px solid #12b76a; }
+    #results li.fail { border-left: 5px solid #f04438; }
+    .status { font-weight: 700; margin-right: .6rem; }
+    .failure { color: #b42318; display: block; margin-top: .25rem; }
+    #error { background: #fff1f0; border: 1px solid #fecdca; border-radius: 6px; padding: .75rem; white-space: pre-wrap; }
+    #fixture-host { position: absolute; left: -10000px; top: 0; width: 900px; min-height: 200px; overflow: visible; }
+    #fixture-label { color: #667085; font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <h1>Element Provenance Fixtures</h1>
+  <p id="fixture-label">Synthetic Facebook-like DOM fixture area is rendered offscreen and labeled for automated browser tests.</p>
+  <section id="fixture-host" aria-label="Synthetic Facebook-like DOM fixture area"></section>
+  <div id="summary" role="status" aria-live="polite">Running 5 browser DOM provenance tests…</div>
+  <div id="error" role="alert" hidden></div>
+  <ol id="results" aria-live="polite"></ol>
+  <script>
+    (() => {
+      const showError = (error) => {
+        const box = document.getElementById('error');
+        if (!box) return;
+        box.hidden = false;
+        box.textContent = `Fixture error: ${error?.message || error}`;
+        const summary = document.getElementById('summary');
+        if (summary) { summary.className = 'fail'; summary.textContent = 'FAIL — fixture could not complete'; }
+      };
+      window.addEventListener('error', (event) => showError(event.error || event.message));
+      window.addEventListener('unhandledrejection', (event) => showError(event.reason));
+      window.__elementProvenanceShowError = showError;
+    })();
+  </script>
+  <script>globalThis.MemberAudit = {};</script>
+  <script src="../facebook-rules.js"></script>
+  <script src="../classifier.js"></script>
+  <script src="element-provenance-fixtures.js"></script>
+  <script>
+    try {
+      const result = MemberAuditElementProvenanceFixtures.run();
+      const list = document.getElementById('results');
+      const summary = document.getElementById('summary');
+      const passed = result.results.filter((item) => item.passed).length;
+      summary.className = result.passed ? 'pass' : 'fail';
+      summary.textContent = `${passed}/${result.results.length} passed${result.passed ? ' — PASS' : ' — FAIL'}`;
+      result.results.forEach((item) => {
+        const row = document.createElement('li');
+        row.className = item.passed ? 'pass' : 'fail';
+        const status = document.createElement('span');
+        status.className = 'status';
+        status.textContent = item.passed ? 'PASS' : 'FAIL';
+        row.append(status, document.createTextNode(item.name));
+        if (!item.passed) {
+          const failure = document.createElement('span');
+          failure.className = 'failure';
+          failure.textContent = item.failure || 'Expected assertion was not satisfied.';
+          row.appendChild(failure);
+        }
+        list.appendChild(row);
+      });
+      document.body.dataset.passed = String(result.passed);
+    } catch (error) {
+      window.__elementProvenanceShowError(error);
+    }
+  </script>
+</body>
+</html>

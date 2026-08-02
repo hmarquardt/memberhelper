@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Unresolved Authorship Fixtures</title>
+<style>body{font:15px/1.45 system-ui,sans-serif;margin:2rem}#summary{font-weight:700;margin:1rem 0}.pass{color:#087f23}.fail{color:#b42318}li{margin:.5rem 0}.failure{display:block;color:#b42318}</style></head>
+<body><h1>Unresolved Authorship Fixtures</h1><div id="summary">Running 12 tests…</div><div id="error" class="fail" hidden></div><ol id="results"></ol>
+<script>window.addEventListener('error',e=>{const x=document.getElementById('error');x.hidden=false;x.textContent=`Fixture error: ${e.error?.message||e.message}`;document.getElementById('summary').textContent='FAIL — fixture error';});</script>
+<script>globalThis.MemberAudit={};</script><script src="../facebook-rules.js"></script><script src="../classifier.js"></script><script src="unresolved-authorship-fixtures.js"></script>
+<script>try{const r=MemberAuditUnresolvedAuthorshipFixtures.run();const s=document.getElementById('summary');s.className=r.passed?'pass':'fail';s.textContent=`${r.results.filter(x=>x.passed).length}/${r.results.length} passed${r.passed?' — PASS':' — FAIL'}`;for(const x of r.results){const li=document.createElement('li');li.className=x.passed?'pass':'fail';li.textContent=`${x.passed?'PASS':'FAIL'} — ${x.name}`;if(!x.passed){const f=document.createElement('span');f.className='failure';f.textContent=x.failure;li.appendChild(f)}document.getElementById('results').appendChild(li)}}catch(e){const x=document.getElementById('error');x.hidden=false;x.textContent=`Fixture error: ${e.message}`;document.getElementById('summary').textContent='FAIL — fixture error'}</script>
+</body></html>

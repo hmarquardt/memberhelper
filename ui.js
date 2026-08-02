@@ -334,6 +334,13 @@
     ]);
   }
 
+  function formatActivityDate(value) {
+    const match = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!match) return value || null;
+    const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12));
+    return new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }).format(date);
+  }
+
   function renderReviewCard() {
     const content = document.querySelector('#fbga-modal-layer .fbga-modal-content');
     if (!content) return;
@@ -381,6 +388,19 @@
     const assessment = classification.inactivityAssessment || member.activityRecon?.inactivityAssessment || {};
     const recency = classification.recencyAssessment || assessment.recencyAssessment || {};
     const recentSourceWindow = (recency.recentActivityEvidence || recency.activityItemsConsidered || []).find((item) => item.recency === 'RECENT' && item.recencyEvidenceBasis === 'SOURCE_WINDOW');
+    const recentDatedItem = (recency.recentActivityEvidence || []).find((item) => item.recencyEvidenceBasis === 'ITEM_DATE');
+    const activityTypeLabel = String(recentDatedItem?.activityType || recency.mostRecentActivityType || 'activity').toLowerCase();
+    const recencySummary = recentDatedItem
+      ? `Recent ${activityTypeLabel}: ${formatActivityDate(recentDatedItem.activityAt)}`
+      : assessment.unresolvedAuthorshipEvidenceFound
+        ? 'Possible member activity was found, but its date could not be verified.'
+      : recency.staleActivityFound && recency.mostRecentActivityAt
+        ? `Last observed authored activity: ${formatActivityDate(recency.mostRecentActivityAt)}`
+        : recency.undatedPositiveActivityFound
+          ? 'Authored activity found, date could not be resolved'
+          : recentSourceWindow
+            ? `Confirmed within ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`}`
+            : 'No dated activity observed';
     const coverage = assessment.coverage || {};
     const surfaces = coverage.surfacesSuccessfullyLoaded || member.activityRecon?.surfacesObserved?.map((surface) => surface.route) || [];
     const windowDays = coverage.memberSummary?.explicitWindowDays;
@@ -404,7 +424,7 @@
       labelledValue('Reactions', activity.reactions),
       labelledValue('Classification', classification.classification),
       labelledValue('Inactivity window', `${recency.recencyPolicyDays || classification.inactivityRecencyDays || 180} days`),
-      labelledValue('Last detected participation', recency.mostRecentActivityAt ? `${recency.mostRecentActivityType || 'Activity'} on ${recency.mostRecentActivityAt}` : recentSourceWindow ? `Confirmed within ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`}` : 'No dated activity observed'),
+      labelledValue('Activity recency', recencySummary),
       labelledValue('Days since detected participation', Number.isFinite(recency.daysSinceMostRecentActivity) ? `${recency.daysSinceMostRecentActivity} days` : null),
       labelledValue('Historical activity', recency.staleActivityFound ? `${recency.staleActivityCount} stale activity item(s) observed` : 'No stale activity observed'),
       labelledValue('Recent activity', recentSourceWindow ? `Recent activity confirmed within Facebook's ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`} participation summary.` : recency.recentActivityFound ? 'Trustworthy recent activity found from an item date.' : classification.classification === 'UNKNOWN' ? 'Recency could not be determined reliably' : 'No meaningful participation detected inside the configured window'),
@@ -535,7 +555,7 @@
     const skipButton = button('Skip Current', () => root.activityRecon.skipCurrent(), 'fbga-subtle');
     const reassessButton = button('Reassess Stored Results', async () => {
       const result = await root.activityRecon.reassessExistingUnknowns();
-      setStatus(`Reassessed ${result.examined}: ${result.active} active, ${result.inactiveCandidates} candidates; repaired ${result.repairedLegacyScopes || 0} legacy scope record(s); ${result.queuedForFacebookRevisit} queued for deeper inspection.`);
+      setStatus(`Reassessed ${result.examined}: ${result.active} active, ${result.inactiveCandidates} candidates; repaired ${result.repairedLegacyScopes || 0} legacy scope record(s); ${result.queuedForFacebookRevisit} queued for live revisit.`);
     }, 'fbga-subtle');
     reconActions.append(inspectButton, queueButton, reconPauseButton, resumeButton, openButton, skipButton, reassessButton, button('Diagnostics', showDiagnostics, 'fbga-subtle'));
     reconSection.append(

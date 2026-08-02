@@ -211,7 +211,7 @@
       const value = dateParts(isoDate(parts));
       return value ? { date: isoDate(value), raw: text, matchedText, rule, precision, approximate: precision === 'approximate' } : null;
     };
-    let match = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+    let match = text.match(/\b(\d{4})-(\d{2})-(\d{2})(?=$|T|\s)/);
     if (match) return valid({ year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) }, 'iso_date', 'exact', match[0]);
     match = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
     if (match) return valid({ year: Number(match[3]), month: Number(match[1]), day: Number(match[2]) }, 'numeric_month_day_year', 'exact', match[0]);
@@ -227,6 +227,13 @@
     }
     if (/\btoday\b/i.test(text)) return { date: currentIso, raw: text, matchedText: 'today', rule: 'relative_today', precision: 'relative_exact', approximate: false };
     if (/\byesterday\b/i.test(text)) return { date: shiftCalendarDays(currentIso, -1), raw: text, matchedText: 'yesterday', rule: 'relative_yesterday', precision: 'relative_exact', approximate: false };
+    match = text.match(/^\s*(\d+)\s*([hdw])\s*$/i);
+    if (match) {
+      const amount = Number(match[1]);
+      const unit = match[2].toLowerCase();
+      if (unit === 'h') return { date: currentIso, raw: text, matchedText: match[0], rule: 'compact_relative_hours', precision: 'relative_hour', approximate: false };
+      return { date: shiftCalendarDays(currentIso, -(amount * (unit === 'w' ? 7 : 1))), raw: text, matchedText: match[0], rule: unit === 'w' ? 'compact_relative_weeks' : 'compact_relative_days', precision: unit === 'w' ? 'relative_week' : 'relative_day', approximate: false };
+    }
     match = text.match(/\b(?:about\s+)?(\d+)\s+(days?|weeks?|months?|years?)\s+ago\b/i);
     if (match) {
       const amount = Number(match[1]);
@@ -246,12 +253,152 @@
     return null;
   }
 
+  function parseVisibleActivityTimestamp(candidate = {}, observedAt = new Date()) {
+    const raw = String(candidate.raw || '').replace(/\s+/g, ' ').trim();
+    const observedDate = observedAt instanceof Date ? observedAt : new Date(observedAt);
+    if (!raw || Number.isNaN(observedDate.getTime())) return null;
+    const source = String(candidate.source || 'visible_text').toLowerCase();
+    let activityAt = null;
+    let activityDate = null;
+    let precision = null;
+    let parserRule = null;
+    let yearInferred = false;
+    if (source === 'data_utime' && /^\d{9,13}$/.test(raw)) {
+      const numeric = Number(raw);
+      const date = new Date(raw.length >= 13 ? numeric : numeric * 1000);
+      if (!Number.isNaN(date.getTime())) {
+        activityAt = date.toISOString(); activityDate = activityAt.slice(0, 10);
+        precision = 'machine_time'; parserRule = 'unix_timestamp';
+      }
+    } else if (source === 'datetime') {
+      const date = new Date(raw);
+      if (!Number.isNaN(date.getTime())) {
+        activityAt = date.toISOString(); activityDate = activityAt.slice(0, 10);
+        precision = /T/.test(raw) ? 'machine_time' : 'day'; parserRule = 'datetime_attribute';
+      }
+    }
+    const compact = raw.match(/^(\d+)\s*([hdw])$/i);
+    if (!activityAt && compact) {
+      const amount = Number(compact[1]);
+      const unit = compact[2].toLowerCase();
+      const milliseconds = amount * (unit === 'h' ? 3600000 : unit === 'd' ? 86400000 : 604800000);
+      const date = new Date(observedDate.getTime() - milliseconds);
+      activityAt = date.toISOString(); activityDate = activityAt.slice(0, 10);
+      precision = unit === 'h' ? 'relative_hour' : unit === 'd' ? 'relative_day' : 'relative_week';
+      parserRule = `compact_relative_${unit === 'h' ? 'hours' : unit === 'd' ? 'days' : 'weeks'}`;
+    }
+    if (!activityAt) {
+      const parsed = parsedActivityDate(raw, observedDate);
+      if (parsed) {
+        activityDate = parsed.date;
+        const clock = raw.match(/\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+        if (clock) {
+          let hour = Number(clock[1]) % 12;
+          if (clock[3].toLowerCase() === 'pm') hour += 12;
+          // Facebook's displayed clock is local UI time; preserve its calendar day
+          // for recency decisions without inventing a timezone conversion.
+          activityAt = `${parsed.date}T${String(hour).padStart(2, '0')}:${String(Number(clock[2] || 0)).padStart(2, '0')}:00.000Z`;
+        } else activityAt = `${parsed.date}T00:00:00.000Z`;
+        precision = parsed.precision === 'inferred_year' ? 'day' : parsed.precision;
+        if (clock) precision = 'minute';
+        parserRule = parsed.rule;
+        yearInferred = /inferred/.test(parsed.rule || '');
+      }
+    }
+    if (!activityAt || !activityDate) return null;
+    const explicitFull = /\b\d{4}\b/.test(raw) || /\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b/i.test(raw);
+    const monthDay = /\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{1,2}\b/i.test(raw);
+    const priority = source === 'data_utime' || source === 'datetime' ? 50
+      : explicitFull && ['aria_label', 'title'].includes(source) ? 45
+        : explicitFull ? 40 : monthDay ? 30 : compact ? 20 : 25;
+    return {
+      raw, activityAt, activityDate, timestampPrecision: precision, timestampParserRule: parserRule,
+      timestampYearInferred: yearInferred, source, priority
+    };
+  }
+
+  function resolveActivityCardTimestamp(card = {}, options = {}) {
+    const observedAt = card.observedAt || options.observedAt || new Date().toISOString();
+    const parsedAt = options.parsedAt || new Date().toISOString();
+    const diagnostics = [];
+    const parsed = [];
+    for (const candidate of (card.timestampCandidates || []).slice(0, 20)) {
+      if (candidate.association && candidate.association !== 'SAME_ACTIVITY_CARD') {
+        diagnostics.push({ raw: candidate.raw, source: candidate.source, accepted: false, reason: candidate.reason || 'Timestamp belongs to an adjacent or unrelated activity card' });
+        continue;
+      }
+      const result = parseVisibleActivityTimestamp(candidate, observedAt);
+      if (!result) {
+        diagnostics.push({ raw: candidate.raw, source: candidate.source, accepted: false, reason: 'Timestamp format was not safely parsed' });
+        continue;
+      }
+      parsed.push({ candidate, result });
+    }
+    const dates = [...new Set(parsed.map((item) => item.result.activityDate))];
+    const materiallyConflicting = dates.some((date, index) => dates.slice(index + 1).some((other) => Math.abs(calendarDayDistance(date, other)) > 2));
+    if (materiallyConflicting) {
+      for (const item of parsed) diagnostics.push({ raw: item.candidate.raw, source: item.candidate.source, accepted: false, parsedActivityAt: item.result.activityAt, reason: 'Timestamp materially conflicts with another candidate in the same activity card' });
+      return { selected: null, conflictDetected: true, diagnostics: { activityEvidenceType: options.activityEvidenceType || null, cardMatched: true, timestampCandidates: diagnostics, selectedTimestampRaw: null, selectedActivityAt: null, bindingMethod: 'SAME_ACTIVITY_CARD', reason: 'Multiple card-local timestamps disagree materially' } };
+    }
+    const selectedItem = parsed.sort((a, b) => b.result.priority - a.result.priority)[0] || null;
+    for (const item of parsed) diagnostics.push({
+      raw: item.candidate.raw, source: item.candidate.source,
+      accepted: item === selectedItem, parsedActivityAt: item.result.activityAt,
+      reason: item === selectedItem ? null : 'A more precise consistent timestamp candidate was selected'
+    });
+    if (!selectedItem) return { selected: null, conflictDetected: false, diagnostics: { activityEvidenceType: options.activityEvidenceType || null, cardMatched: true, timestampCandidates: diagnostics, selectedTimestampRaw: null, selectedActivityAt: null, bindingMethod: 'SAME_ACTIVITY_CARD', reason: 'No card-local timestamp could be parsed' } };
+    const selected = selectedItem.result;
+    return {
+      selected: {
+        activityAt: selected.activityAt, activityDateRaw: selected.raw, activityDatePrecision: selected.timestampPrecision,
+        activityDateSource: ['data_utime', 'datetime'].includes(selected.source) ? 'MACHINE_READABLE_TIMESTAMP'
+          : ['aria_label', 'title'].includes(selected.source) ? 'ACCESSIBILITY_TIMESTAMP' : 'VISIBLE_CARD_TIMESTAMP',
+        timestampRaw: selected.raw, timestampParsedAt: parsedAt, timestampPrecision: selected.timestampPrecision,
+        timestampSource: ['data_utime', 'datetime'].includes(selected.source) ? 'MACHINE_READABLE_TIMESTAMP'
+          : ['aria_label', 'title'].includes(selected.source) ? 'ACCESSIBILITY_TIMESTAMP' : 'VISIBLE_CARD_TIMESTAMP',
+        timestampObservedAt: observedAt, timestampYearInferred: selected.timestampYearInferred,
+        timestampParserRule: selected.timestampParserRule
+      },
+      conflictDetected: false,
+      diagnostics: { activityEvidenceType: options.activityEvidenceType || null, cardMatched: true, timestampCandidates: diagnostics, selectedTimestampRaw: selected.raw, selectedActivityAt: selected.activityAt, bindingMethod: 'SAME_ACTIVITY_CARD', reason: null }
+    };
+  }
+
   function activityTypeForEvidence(item = {}) {
     const value = `${item.activityType || ''} ${item.type || ''} ${item.description || ''}`;
     if (/comment/i.test(value)) return 'COMMENT';
     if (/reaction|like/i.test(value)) return 'REACTION';
     if (/post/i.test(value)) return 'POST';
     return 'ACTIVITY';
+  }
+
+  function unresolvedAuthorshipCandidates(surfaces = []) {
+    const matches = [];
+    for (const surface of surfaces || []) {
+      for (const candidate of surface.positiveEvidenceCandidates || []) {
+        const code = candidate.rejectionCode || candidate.failureCode;
+        const plausibleType = /AUTHORED_GROUP_(?:POST|COMMENT)/.test(candidate.evidenceType || '') || /posted to|actions for this post by|received\s+\d+\s+(?:comments?|reactions?)\s+on\s+(?:her|his|their) comment/i.test(candidate.candidate || '');
+        if ((candidate.provenance || candidate.candidateProvenance) === 'LIVE_TEXT_FALLBACK' && code === 'LIVE_TEXT_ONLY_AUTHORSHIP_REJECTED' && candidate.accepted === false && candidate.identityMatch === true && candidate.groupMatch === true && plausibleType) matches.push(candidate);
+      }
+      for (const diagnostic of surface.liveAuthorshipDiagnostics || []) {
+        const code = diagnostic.rejectionCode || diagnostic.failureCode || diagnostic.activityTimestampDiagnostics?.failureCode;
+        if ((diagnostic.provenance || diagnostic.candidateProvenance) === 'LIVE_TEXT_FALLBACK' && code === 'LIVE_TEXT_ONLY_AUTHORSHIP_REJECTED' && diagnostic.activityTimestampDiagnostics?.identityMatch === true && diagnostic.activityTimestampDiagnostics?.groupMatch === true) matches.push(diagnostic);
+      }
+    }
+    return matches;
+  }
+
+  function unresolvedAuthorshipEvidence(surfaces = []) {
+    const candidates = [...new Map(unresolvedAuthorshipCandidates(surfaces).map((candidate) => [
+      `${candidate.candidate || candidate.candidateText || ''}|${candidate.evidenceType || ''}|${candidate.activityTimestampDiagnostics?.failureCode || candidate.rejectionCode || candidate.failureCode || ''}`,
+      candidate
+    ])).values()];
+    return {
+      found: candidates.length > 0,
+      count: candidates.length,
+      types: [...new Set(candidates.map((candidate) => /comment|received/i.test(`${candidate.evidenceType || ''} ${candidate.candidate || ''}`) ? 'AUTHORED_GROUP_COMMENT_PATTERN' : 'AUTHORED_GROUP_POST_PATTERN'))],
+      candidates
+    };
   }
 
   function isPositiveActivityEvidence(item = {}) {
@@ -457,7 +604,7 @@
     const explicitItems = Array.isArray(options.activityItems) ? options.activityItems : [];
     const items = [];
     const addItem = (item) => {
-      const key = `${item.activityType}|${item.activityAt || ''}|${item.scopeWindowDays || ''}|${item.sourceText || ''}`;
+      const key = `${item.activityType}|${item.activityAt || ''}|${item.scopeWindowDays || ''}|${item.logicalActivityContainer || item.sourceText || ''}`;
       if (!items.some((existing) => existing.key === key)) items.push({ ...item, key });
     };
     for (const record of [...explicitItems, ...positiveEvidence]) {
@@ -469,7 +616,7 @@
       addItem({
         activityType, activityValue: Number.isFinite(evidenceActivityValue(record)) ? evidenceActivityValue(record) : null,
         evidenceType: record.type || null, originalEvidenceType: record.type || null,
-        activityAt: parsed?.date || null, datePrecision: parsed?.precision || null, dateParserRule: parsed?.rule || null,
+        activityAt: parsed?.date || null, datePrecision: record.activityDatePrecision || parsed?.precision || null, dateParserRule: record.timestampParserRule || parsed?.rule || null,
         approximate: Boolean(parsed?.approximate), scopeWindowDays: Number.isFinite(windowDays) ? windowDays : null,
         sourceWindowLabel: record.scope?.scopeLabel || record.sourceWindowLabel || null,
         sourceWindowSemanticType: record.sourceWindowSemanticType || record.scope?.semanticType || (structuredAuthoredWindow ? 'PARTICIPATION' : null),
@@ -481,31 +628,22 @@
         scopeRepair: record.scopeRepair || null,
         scopeWindowCandidates: record.scopeWindowCandidates || [],
         scopeBindingRejectionReasons: record.scopeBindingRejectionReasons || [],
+        activityDateRaw: record.activityDateRaw || record.timestampRaw || null,
+        activityDatePrecision: record.activityDatePrecision || record.timestampPrecision || null,
+        activityDateSource: record.activityDateSource || record.timestampSource || null,
+        timestampObservedAt: record.timestampObservedAt || record.observedAt || null,
+        timestampYearInferred: record.timestampYearInferred === true,
+        timestampParserRule: record.timestampParserRule || null,
+        logicalActivityContainer: record.logicalActivityContainer || null,
+        logicalActivityCardId: record.logicalActivityCardId || null,
+        timestampExtractionPath: record.timestampExtractionPath || null,
+        cardMatched: record.cardMatched ?? null,
+        cardBindingMethod: record.cardBindingMethod || null,
+        timestampCandidates: Array.isArray(record.timestampCandidates) ? record.timestampCandidates.slice(0, 20) : [],
+        activityTimestampDiagnostics: record.activityTimestampDiagnostics || null,
         sourceSectionText: record.sourceSectionText || null, sourceSurface: record.sourceSurface || record.source || null,
         sourceText, source: record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null
       });
-    }
-    const surfaceTexts = surfaces.flatMap((surface) => [
-      ...(surface.relevantVisibleText || []), ...(surface.headings || []),
-      ...(surface.sectionContexts || []).map((context) => context.text || ''),
-      (surface.relevantVisibleText || []).join(' ')
-    ]);
-    for (const text of surfaceTexts) {
-      if (!/posted to|actions for this post by|received\s+\d+.*on\s+(?:her|his|their)\s+comment|comment\s+by|reaction\s+by/i.test(text)) continue;
-      const parsed = parsedActivityDate(text, currentIso);
-      if (!parsed) continue;
-      const activityType = /comment/i.test(text) ? 'COMMENT' : /reaction/i.test(text) ? 'REACTION' : 'POST';
-      if (positiveEvidence.some((item) => activityTypeForEvidence(item) === activityType)) addItem({ activityType, evidenceType: 'DATED_RENDERED_ACTIVITY', activityAt: parsed.date, datePrecision: parsed.precision, dateParserRule: parsed.rule, approximate: parsed.approximate, scopeWindowDays: null, sourceText: text, source: 'Facebook rendered member activity surface' });
-    }
-    for (const surface of surfaces) {
-      const parsedCandidates = [...new Map((surface.activityDateCandidates || []).map((text) => {
-        const parsed = parsedActivityDate(text, currentIso); return parsed ? [parsed.date, { ...parsed, text }] : [null, null];
-      }).filter(([date]) => date)).values()];
-      if (parsedCandidates.length !== 1) continue;
-      const type = /comment/i.test(`${surface.activityViewType || ''} ${surface.label || ''}`) ? 'COMMENT' : /post/i.test(`${surface.activityViewType || ''} ${surface.label || ''}`) ? 'POST' : null;
-      if (!type || !positiveEvidence.some((item) => activityTypeForEvidence(item) === type)) continue;
-      const parsed = parsedCandidates[0];
-      addItem({ activityType: type, evidenceType: 'SINGLE_DATED_MEMBER_SURFACE_ITEM', activityAt: parsed.date, datePrecision: parsed.precision, dateParserRule: parsed.rule, approximate: parsed.approximate, scopeWindowDays: null, sourceText: parsed.text, source: surface.label || 'Facebook rendered member activity surface' });
     }
     const considered = items.map((item) => {
       if (item.identityMatch === false || item.groupMatch === false) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', recencyReason: 'Positive evidence did not retain a trusted same-member and same-group context' };
@@ -538,7 +676,10 @@
     const policyDays = Number.isInteger(configuredPolicyDays) && configuredPolicyDays >= 1 && configuredPolicyDays <= 3650 ? configuredPolicyDays : 180;
     const currentIso = shiftCalendarMonths(options.now || new Date(), 0);
     const logicalSurfaces = root.facebookRules?.dedupeLogicalSurfaces ? root.facebookRules.dedupeLogicalSurfaces(surfaces) : surfaces;
-    const positiveEvidence = normalizePositiveEvidenceScopes(inputPositiveEvidence, logicalSurfaces);
+    const timestampEnrichedEvidence = root.facebookRules?.enrichAuthoredEvidenceTimestamps
+      ? root.facebookRules.enrichAuthoredEvidenceTimestamps(inputPositiveEvidence, logicalSurfaces)
+      : inputPositiveEvidence;
+    const positiveEvidence = normalizePositiveEvidenceScopes(timestampEnrichedEvidence, logicalSurfaces);
     const attempts = options.surfaceAttempts || logicalSurfaces.map((surface) => ({ route: surface.route, status: surface.loadStatus || 'success' }));
     const successful = logicalSurfaces.filter((surface) => (surface.loadStatus || 'success') === 'success');
     const trustedSuccessful = successful.filter((surface) => surface.identityMatch !== false && surface.groupMatch !== false);
@@ -566,11 +707,13 @@
     const materiallyIncomplete = successful.some((surface) => surface.ambiguityPenalty === true);
 
     const recency = recencyAssessmentForEvidence(positiveEvidence, logicalSurfaces, options, currentIso, policyDays);
+    const unresolvedAuthorship = unresolvedAuthorshipEvidence(logicalSurfaces);
     if (recency.recentActivityFound) add('RECENT_POSITIVE_EVIDENCE_OVERRIDES_NEGATIVE', 0, 'Accepted activity within the configured recency window overrides every negative signal');
     else if (recency.staleActivityFound) add('STALE_ACTIVITY_OUTSIDE_POLICY_WINDOW', 0, 'Historical participation was found, but it predates the configured activity cutoff');
     if (recency.undatedPositiveActivityFound) add('UNDATED_ACTIVITY_RECENCY_UNKNOWN', 0, 'Accepted authored activity lacked an interpretable date or explicit recent scope');
     if (participation && explicitWindowDays === 30 && zeroPosts && zeroComments) add('LAST_30_DAYS_ZERO_POSTS_COMMENTS', 30, 'Facebook explicitly showed 0 posts and 0 comments for the last 30 days');
     else if (participation && zeroPosts && zeroComments) add('OTHER_EXPLICIT_WINDOW_ZERO_POSTS_COMMENTS', 0, `Facebook showed 0 posts and 0 comments for an explicit ${explicitWindowDays || 'unknown'}-day window, which does not satisfy the required 30-day summary`);
+    if (participation && zeroPosts && zeroComments && recency.recentActivityFound) add('SUMMARY_ITEM_EVIDENCE_CONFLICT', 0, 'A direct dated or explicitly recent activity item contradicted the summary zero counts; the direct member-specific signal protects the member');
     if (groupPostsSurface && !acceptedTypes.has('AUTHORED_GROUP_POST')) add('GROUP_POSTS_SURFACE_NO_AUTHORED_POST_FOUND', 20, 'Group Posts surface rendered without accepted member-authored post evidence');
     if (commentsSurface && !acceptedTypes.has('AUTHORED_GROUP_COMMENT')) add('COMMENTS_SURFACE_NO_AUTHORED_COMMENT_FOUND', 15, 'Member-specific comments surface rendered without accepted authored-comment evidence');
     if (contributionsSurface && !positiveEvidence.length) add('CONTRIBUTIONS_NO_POSITIVE_ACTIVITY_FOUND', 10, 'Contributions rendered without accepted authored activity; completeness remains unknown');
@@ -584,6 +727,7 @@
     if (materiallyIncomplete) reasonCodes.push('SURFACE_MATERIALLY_INCOMPLETE');
     if (paginationObserved) add('PAGINATION_NOT_EXHAUSTED', -15, 'Pagination or hidden-result coverage was detected and not exhausted');
     if (timedOut) add('INSPECTION_TIMEOUT', -10, 'DOM inspection timed out');
+    if (unresolvedAuthorship.found) reasonCodes.push('UNRESOLVED_LIVE_AUTHORSHIP_TEXT');
 
     const score = Math.max(0, Math.min(100, components.reduce((total, item) => total + item.points, 0)));
     const minimumCoverage = {
@@ -603,7 +747,7 @@
     const inspectionSufficientForRecencyDecision = Boolean(canonical && independentAdditional >= 1 && evidenceBaseForNoRecentActivity && technicalCoverageSound && !recency.undatedPositiveActivityFound);
     if (inspectionSufficientForRecencyDecision) reasonCodes.push('RECENCY_INSPECTION_SUFFICIENT');
     else reasonCodes.push('RECENCY_INSPECTION_INSUFFICIENT');
-    const classification = recency.recentActivityFound ? 'ACTIVE' : materialError ? 'ERROR' : inspectionSufficientForRecencyDecision ? 'INACTIVE_CANDIDATE' : 'UNKNOWN';
+    const classification = recency.recentActivityFound ? 'ACTIVE' : materialError ? 'ERROR' : unresolvedAuthorship.found ? 'UNKNOWN' : inspectionSufficientForRecencyDecision ? 'INACTIVE_CANDIDATE' : 'UNKNOWN';
     const confidence = classification === 'ACTIVE'
       ? (recency.activityItemsConsidered.some((item) => item.recency === 'RECENT' && (item.scopeWindowDays || item.datePrecision === 'exact' || item.datePrecision === 'relative_exact')) ? 'HIGH' : 'MEDIUM')
       : classification === 'INACTIVE_CANDIDATE'
@@ -636,6 +780,13 @@
         sourceWindowSource: item.sourceWindowSource || null, scopeBindingMethod: item.scopeBindingMethod || null,
         scopeObservedAt: item.scopeObservedAt || null, scopeParserVersion: item.scopeParserVersion || null,
         scopeMigrationSource: item.scopeMigrationSource || null, scopeRepair: item.scopeRepair || null,
+        activityDateRaw: item.activityDateRaw || null, activityDatePrecision: item.activityDatePrecision || null,
+        activityDateSource: item.activityDateSource || null, timestampObservedAt: item.timestampObservedAt || null,
+        timestampYearInferred: item.timestampYearInferred === true, timestampParserRule: item.timestampParserRule || null,
+        logicalActivityContainer: item.logicalActivityContainer || null, logicalActivityCardId: item.logicalActivityCardId || null,
+        timestampExtractionPath: item.timestampExtractionPath || null, cardMatched: item.cardMatched ?? null,
+        cardBindingMethod: item.cardBindingMethod || null, timestampCandidates: item.timestampCandidates || [],
+        activityTimestampDiagnostics: item.activityTimestampDiagnostics || null,
         scopeWindowCandidates: item.scopeWindowCandidates || [], scopeBindingRejectionReasons: item.scopeBindingRejectionReasons || [], activityType: item.activityType,
         value: item.activityValue ?? null, sourceSurface: item.sourceSurface || item.source || null,
         originalEvidenceType: item.originalEvidenceType || item.evidenceType || null,
@@ -652,22 +803,34 @@
         ...(groupUncertain ? ['GROUP_MATCH_UNCERTAIN'] : []), ...(paginationObserved ? ['PAGINATION_NOT_EXHAUSTED'] : []),
         ...(timedOut ? ['INSPECTION_TIMEOUT'] : []), ...(unsafeBoundControl ? ['ACTIVITY_CONTROL_UNSAFE_OR_AMBIGUOUS'] : []),
         ...(materiallyIncomplete ? ['SURFACE_MATERIALLY_INCOMPLETE'] : []),
-        ...(recency.undatedPositiveActivityFound ? ['UNDATED_ACTIVITY_RECENCY_UNKNOWN'] : [])
+        ...(recency.undatedPositiveActivityFound ? ['UNDATED_ACTIVITY_RECENCY_UNKNOWN'] : []),
+        ...(unresolvedAuthorship.found ? ['UNRESOLVED_LIVE_AUTHORSHIP_TEXT'] : [])
       ]
     };
     const recentSourceWindow = recency.recentActivityEvidence.find((item) => item.recencyEvidenceBasis === 'SOURCE_WINDOW');
+    const recentItemDate = recency.recentActivityEvidence.find((item) => item.recencyEvidenceBasis === 'ITEM_DATE');
     const reason = classification === 'INACTIVE_CANDIDATE'
       ? `No meaningful group participation was detected within the configured ${policyDays}-day inactivity window; this is not a lifetime-inactivity claim.${recency.mostRecentActivityAt ? ` Last detected participation was ${recency.daysSinceMostRecentActivity} days ago.` : ''}`
       : classification === 'ACTIVE' ? recentSourceWindow
         ? `Recent activity was confirmed within Facebook's ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`} participation summary`
-        : `Trustworthy member-specific participation was found within the configured ${policyDays}-day window`
+        : recentItemDate
+          ? `Member-authored group ${String(recentItemDate.activityType || 'activity').toLowerCase()} was observed ${recentItemDate.daysAgo} days ago`
+          : `Trustworthy member-specific participation was found within the configured ${policyDays}-day window`
+      : unresolvedAuthorship.found ? 'Facebook showed activity that appears to belong to this member, but the audit could not verify it well enough to decide.'
         : materialError ? 'Inspection failed materially'
           : `The inspection could not reliably determine whether meaningful participation occurred within the configured ${policyDays}-day window.`;
     return {
-      schemaVersion: 4, positiveEvidenceFound: positiveEvidence.length > 0, normalizedPositiveEvidence: positiveEvidence,
+      schemaVersion: 5, positiveEvidenceFound: positiveEvidence.length > 0, normalizedPositiveEvidence: positiveEvidence,
       scopeRepairs: positiveEvidence.map((item) => item.scopeRepair ? { evidenceType: item.type, activityType: item.activityType || null, value: item.value ?? null, ...item.scopeRepair } : null).filter(Boolean),
+      activityTimestampDiagnostics: positiveEvidence.map((item) => item.activityTimestampDiagnostics ? {
+        evidenceType: item.type, logicalActivityContainer: item.logicalActivityContainer || null, ...item.activityTimestampDiagnostics
+      } : null).filter(Boolean),
       recentPositiveEvidenceFound: recency.recentActivityFound, coverage, coverageScore: score, confidenceScore: score, inactivityScore: score,
-      scoreComponents: components, confidence, reasonCodes, minimumCoverage, minimumCoverageMet, classification, reason, evidence, recencyAssessment
+      scoreComponents: components, confidence, reasonCodes, minimumCoverage, minimumCoverageMet, classification, reason, evidence,
+      unresolvedAuthorshipEvidenceFound: unresolvedAuthorship.found,
+      unresolvedAuthorshipEvidenceCount: unresolvedAuthorship.count,
+      unresolvedAuthorshipEvidenceTypes: unresolvedAuthorship.types,
+      recencyAssessment: { ...recencyAssessment, unresolvedAuthorshipEvidenceFound: unresolvedAuthorship.found, unresolvedAuthorshipEvidenceCount: unresolvedAuthorship.count, unresolvedAuthorshipEvidenceTypes: unresolvedAuthorship.types }
     };
   }
 
@@ -690,11 +853,14 @@
     potentialScore = Math.min(100, potentialScore);
     const missingMaterialCoverage = missingActivityTypes.length > 0 && assessment.recencyAssessment?.inspectionSufficientForRecencyDecision !== true;
     const technicalAmbiguity = coverage.paginationObserved || coverage.timedOut || assessment.reasonCodes?.includes('SURFACE_LOAD_FAILURE') || assessment.recencyAssessment?.undatedPositiveActivityFound;
-    const needed = Boolean(missingMaterialCoverage || technicalAmbiguity || assessment.recencyAssessment?.inspectionSufficientForRecencyDecision !== true);
+    const storedCardContextMissing = (assessment.normalizedPositiveEvidence || []).some((item) => item.activityTimestampDiagnostics?.failureCode === 'STORED_ACTIVITY_CARD_CONTEXT_UNAVAILABLE') ||
+      (assessment.evidence || []).some((item) => item.activityTimestampDiagnostics?.failureCode === 'STORED_ACTIVITY_CARD_CONTEXT_UNAVAILABLE');
+    const unresolvedText = assessment.unresolvedAuthorshipEvidenceFound === true || assessment.recencyAssessment?.unresolvedAuthorshipEvidenceFound === true;
+    const needed = Boolean(missingMaterialCoverage || technicalAmbiguity || storedCardContextMissing || unresolvedText || assessment.recencyAssessment?.inspectionSufficientForRecencyDecision !== true);
     return {
       needed, missingActivityTypes, potentialScore,
       reason: needed
-        ? missingMaterialCoverage ? `Live ${missingActivityTypes.join(' and ')} coverage could materially change the stored UNKNOWN assessment` : 'Stored assessment contains loading, timeout, or pagination ambiguity'
+        ? unresolvedText ? 'Unresolved text-only authorship requires a live DOM revisit' : storedCardContextMissing ? 'Stored activity-card context is unavailable; a live DOM revisit is required' : missingMaterialCoverage ? `Live ${missingActivityTypes.join(' and ')} coverage could materially change the stored UNKNOWN assessment` : 'Stored assessment contains loading, timeout, or pagination ambiguity'
         : 'Stored coverage is sufficient for a recency-policy decision'
     };
   }
@@ -802,5 +968,5 @@
     return totals;
   }
 
-  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, reassessmentTotals, computeGroupTotals, memberEligibilityState, memberActivityClassification, normalizePositiveEvidenceScopes, scopeRepairNeeded, isPositiveActivityEvidence, isPrimaryPositiveActivityEvidence, membershipAgeMonths, shiftCalendarMonths, shiftCalendarDays, calendarDayDistance, parsedActivityDate };
+  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, reassessmentTotals, computeGroupTotals, memberEligibilityState, memberActivityClassification, normalizePositiveEvidenceScopes, scopeRepairNeeded, unresolvedAuthorshipCandidates, unresolvedAuthorshipEvidence, isPositiveActivityEvidence, isPrimaryPositiveActivityEvidence, membershipAgeMonths, shiftCalendarMonths, shiftCalendarDays, calendarDayDistance, parsedActivityDate, parseVisibleActivityTimestamp, resolveActivityCardTimestamp };
 })();

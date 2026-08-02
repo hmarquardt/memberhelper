@@ -28,6 +28,36 @@
     if (session.queueMode === 'single') return (session.processedInBatch || 0) < 1;
     return session.batchLimit === 'all' || (session.processedInBatch || 0) < Number(session.batchLimit || 0);
   }
+  const TARGETED_REVISIT_FAILURES = new Set(['STORED_ACTIVITY_CARD_CONTEXT_UNAVAILABLE', 'STORED_ACTIVITY_CARD_CONTEXT_MISSING', 'STORED_REASSESSMENT_INSUFFICIENT', 'LIVE_TEXT_ONLY_AUTHORSHIP_REJECTED']);
+  function storedRevisitFailureCode(member = {}) {
+    if (TARGETED_REVISIT_FAILURES.has(member.revisitIntent?.failureCode)) return member.revisitIntent.failureCode;
+    const dispatchFailure = member.activityRecon?.dispatch?.failureCode || member.activityInspection?.dispatch?.failureCode;
+    if (TARGETED_REVISIT_FAILURES.has(dispatchFailure)) return dispatchFailure;
+    const evidence = [
+      ...(member.activityRecon?.positiveEvidence || []), ...(member.activityInspection?.evidence || []),
+      ...(member.activityRecon?.inactivityAssessment?.normalizedPositiveEvidence || []), ...(member.activityInspection?.inactivityAssessment?.normalizedPositiveEvidence || [])
+    ];
+    const diagnostic = evidence.map((item) => item?.activityTimestampDiagnostics || item).find((item) => TARGETED_REVISIT_FAILURES.has(item?.failureCode));
+    return diagnostic?.failureCode || null;
+  }
+  function hasPendingLiveRevisit(member = {}) {
+    return member.revisitIntent?.required === true || member.activityRecon?.reassessmentNeedsFacebook === true || Boolean(storedRevisitFailureCode(member));
+  }
+  function dispatchModeForMember(member = {}) {
+    if (hasPendingLiveRevisit(member) || member.activityReconState === 'AWAITING_ACTIVITY_RECON') return 'LIVE_RECON';
+    return 'STORED_REASSESSMENT';
+  }
+  function dispatchReasonForMember(member = {}) {
+    if (member.revisitIntent?.required === true) return member.revisitIntent.reason || 'TARGETED_REASSESSMENT_REVISIT';
+    if (member.activityRecon?.reassessmentNeedsFacebook === true || storedRevisitFailureCode(member)) return 'TARGETED_REASSESSMENT_REVISIT';
+    return member.activityReconState === 'AWAITING_ACTIVITY_RECON' ? 'NORMAL_RECON_QUEUE' : 'STORED_EVIDENCE_SUFFICIENT';
+  }
+  function queueItemForMember(member = {}) {
+    return { ...member, dispatchMode: dispatchModeForMember(member), dispatchReason: dispatchReasonForMember(member) };
+  }
+  function isQueueEligibleMember(member = {}) {
+    return member.eligibleForActivityReview === true && !FINAL_STATES.has(member.activityReconState) && member.activityReconState !== 'INSPECTION_ERROR' && member.activityReconState !== 'INSPECTING_ACTIVITY';
+  }
   function markMemberProcessed(session, memberKey) {
     session.processedMemberKeys = Array.isArray(session.processedMemberKeys) ? session.processedMemberKeys : [];
     if (memberKey && session.processedMemberKeys.includes(memberKey)) return false;
@@ -55,9 +85,7 @@
       member.minimumMembershipMonths === settings.gracePeriodMonths &&
       member.eligibilityEvaluationDate === evaluationDate && member.eligibleForActivityReview === true
     );
-    const members = eligibleMembers.filter((member) =>
-      !FINAL_STATES.has(member.activityReconState) && member.activityReconState !== 'INSPECTION_ERROR' && member.activityReconState !== 'INSPECTING_ACTIVITY'
-    ).sort((a, b) => String(a.discoveryTimestamp || '').localeCompare(String(b.discoveryTimestamp || '')) || String(a.displayName).localeCompare(String(b.displayName)));
+    const members = eligibleMembers.filter(isQueueEligibleMember).map(queueItemForMember).sort((a, b) => Number(b.dispatchReason === 'TARGETED_REASSESSMENT_REVISIT') - Number(a.dispatchReason === 'TARGETED_REASSESSMENT_REVISIT') || String(a.discoveryTimestamp || '').localeCompare(String(b.discoveryTimestamp || '')) || String(a.displayName).localeCompare(String(b.displayName)));
     state.eligibleAwaiting = members.length;
     state.reconCounts = {
       awaiting: members.length,
@@ -88,6 +116,16 @@
       activeFilterLabels: surface.activeFilterLabels || [],
       rangeIndicators: surface.rangeIndicators, emptyStateText: surface.emptyStateText,
       activityDateCandidates: surface.activityDateCandidates || [],
+      liveAuthorshipDiagnostics: (surface.liveAuthorshipDiagnostics || []).slice(0, 40),
+      activityCardBindingDiagnostics: (surface.activityCardBindingDiagnostics || []).slice(0, 12).map((item) => {
+        const { originNode: _originNode, sourceNode: _sourceNode, cardNode: _cardNode, ...sanitized } = item || {};
+        return sanitized;
+      }),
+      activityCards: (surface.activityCards || []).slice(0, 40).map((card) => {
+        const { sourceNode: _sourceNode, cardNode: _cardNode, ...serializedCard } = card;
+        return serializedCard;
+      }),
+      liveDomAvailable: surface.liveDomAvailable === true,
       scope: surface.scope, semantics: surface.semantics,
       controlInteraction: surface.controlInteraction || null,
       loadStatus: surface.loadStatus || 'success', identityMatch: surface.identityMatch !== false,
@@ -119,6 +157,7 @@
     const positiveEvidence = inactivityAssessment.normalizedPositiveEvidence || inputPositiveEvidence;
     const classification = inactivityAssessment.classification;
     const effectiveReconState = classification === 'ACTIVE' ? 'ACTIVE_EVIDENCE_FOUND' : classification === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : classification === 'ERROR' ? 'INSPECTION_ERROR' : reconState;
+    const dispatch = { ...(session.dispatch || {}), requestedMode: session.requestedDispatchMode || session.dispatch?.requestedMode || 'LIVE_RECON', actualMode: session.actualDispatchMode || session.dispatch?.actualMode || 'LIVE_RECON', state: 'LIVE_RECON_COMPLETED', completedAt };
     const evidence = root.facebookRules.dedupeEvidence([...positiveEvidence, ...(inactivityAssessment.evidence || [])]);
     const activity = { posts: null, comments: null, reactions: null };
     for (const surface of session.surfacesObserved || []) {
@@ -128,7 +167,7 @@
       method: 'two_stage_activity_inactivity_assessment', timestamp: completedAt, completedAt,
       ...activity, classification, reason: inactivityAssessment.reason || reason, evidence,
       scope: 'EXPLICIT_WINDOWS_ONLY_UNLESS_FACEBOOK_STATES_COMPLETE', reconState: effectiveReconState,
-      inactivityAssessment
+      inactivityAssessment, dispatch
     };
     const activityRecon = {
       memberId: member.memberId || null, displayName: member.displayName,
@@ -140,10 +179,14 @@
       contributionsVisited: (session.routesVisited || []).some((url) => /\/contributions\/?(?:[?#]|$)/i.test(url)),
       positiveEvidence,
       inactivityAssessment,
+      dispatch,
       graphqlOperationsObserved: [...new Set((session.surfacesObserved || []).flatMap((item) => item.graphqlOperationsObserved || []))],
       finalReconState: effectiveReconState, finalClassification: classification, reason: inactivityAssessment.reason || reason
     };
-    await root.db.put('members', { ...member, profileUrl: root.facebookRules.normalizeProfileUrl(member.profileUrl), activity, activityInspection, activityRecon, activityReconState: effectiveReconState, activityInspectionStatus: 'COMPLETE' });
+    const resolvedIntent = member.revisitIntent?.required && dispatch.actualMode === 'LIVE_RECON'
+      ? { ...member.revisitIntent, required: false, state: 'LIVE_RECON_COMPLETED', resolvedAt: completedAt, outcome: classification }
+      : member.revisitIntent;
+    await root.db.put('members', { ...member, profileUrl: root.facebookRules.normalizeProfileUrl(member.profileUrl), activity, activityInspection, activityRecon, activityReconState: effectiveReconState, activityInspectionStatus: 'COMPLETE', ...(resolvedIntent ? { revisitIntent: resolvedIntent } : {}) });
     await root.db.put('classifications', {
       key: member.key, memberKey: member.key, groupKey: member.groupKey, displayName: member.displayName,
       classification, method: activityInspection.method, reason: inactivityAssessment.reason || reason, evidence,
@@ -301,7 +344,27 @@
     state.role = 'inspection';
     state.running = true;
     state.currentMember = { key: session.currentMemberKey, displayName: session.currentDisplayName, profileUrl: session.currentProfileUrl };
-    setStage('Waiting for Facebook SPA/DOM stability…');
+    const requestedDispatchMode = session.requestedDispatchMode || session.dispatch?.requestedMode || 'LIVE_RECON';
+    if (requestedDispatchMode !== 'LIVE_RECON') {
+      const mismatch = { requestedMode: requestedDispatchMode, actualMode: 'STORED_REASSESSMENT', failureCode: 'DISPATCH_MODE_MISMATCH', reason: 'Inspection worker received a non-live dispatch request' };
+      session.dispatch = { ...(session.dispatch || {}), ...mismatch, state: 'DISPATCH_MODE_MISMATCH', diagnosedAt: now() };
+      session.status = 'paused';
+      session.stopReason = 'DISPATCH_MODE_MISMATCH: live revisit was not entered';
+      await saveSession(session);
+      await root.db.put('diagnostics', { at: now(), severity: 'dispatch_mismatch', memberKey: session.currentMemberKey, dispatch: mismatch });
+      const mismatchMember = await root.db.get('members', session.currentMemberKey);
+      if (mismatchMember) await root.db.put('members', { ...mismatchMember, activityReconState: 'AWAITING_ACTIVITY_RECON', revisitIntent: { ...(mismatchMember.revisitIntent || {}), required: true, mode: 'LIVE_RECON', state: 'REVISIT_REQUIRED', reason: 'DISPATCH_MODE_MISMATCH', lastFailureAt: now() } });
+      setStage('Dispatch mismatch detected; member remains queued for live revisit', { running: false, paused: true });
+      return;
+    }
+    const liveStartedAt = now();
+    session.requestedDispatchMode = 'LIVE_RECON';
+    session.actualDispatchMode = 'LIVE_RECON';
+    session.dispatch = { ...(session.dispatch || {}), requestedMode: 'LIVE_RECON', actualMode: 'LIVE_RECON', state: 'LIVE_RECON_STARTED', startedAt: liveStartedAt };
+    const liveMember = await root.db.get('members', session.currentMemberKey);
+    if (liveMember?.revisitIntent?.required) await root.db.put('members', { ...liveMember, revisitIntent: { ...liveMember.revisitIntent, state: 'LIVE_RECON_STARTED', startedAt: liveStartedAt } });
+    await saveSession(session);
+    setStage(session.dispatch.source === 'TARGETED_REASSESSMENT_REVISIT' ? 'Live revisit in progress…' : 'Waiting for Facebook SPA/DOM stability…');
     const domStability = await root.facebookRules.waitForDomStability({ quietMs: 1200, timeoutMs: 15000 });
     const persistedSession = await getSession(session.groupKey);
     if (persistedSession?.status === 'paused') {
@@ -377,6 +440,7 @@
       evidence: [], candidates: evaluatedPositive.candidates.map((candidate) => ({ ...candidate, accepted: false, evidenceType: null, reason: 'Clicked activity view did not pass same-member, same-group, and meaningful-change validation' }))
     } : evaluatedPositive;
     surface.positiveEvidenceCandidates = positive.candidates;
+    surface.liveAuthorshipDiagnostics = evaluatedPositive.diagnostics || [];
     if (pendingControl) {
       const recorded = (session.activityControlInteractions || []).find((item) => interactionKey(item) === interactionKey(pendingControl));
       if (recorded) storeControlInteraction(session, {
@@ -444,24 +508,33 @@
       const selectedAtStart = new Set(session.batchMemberKeys);
       queue = queue.filter((member) => selectedAtStart.has(member.key));
     }
-    const member = queue[0];
+    const queueItem = queue[0];
+    const member = queueItem;
     if (!member) { session.status = 'complete'; await saveSession(session); setStage('No eligible members await reconnaissance', { running: false }); return; }
     const group = root.scanner.state().group;
     const url = root.facebookRules.canonicalMemberUrl(member, group);
     if (!url) throw new Error('Could not construct a group-scoped Facebook member URL');
     const startedAt = now();
-    const storedRecon = member.activityRecon?.reassessmentNeedsFacebook ? member.activityRecon : null;
+    const requestedDispatchMode = queueItem.dispatchMode || dispatchModeForMember(member);
+    const dispatchReason = queueItem.dispatchReason || dispatchReasonForMember(member);
+    const targetedLiveRevisit = requestedDispatchMode === 'LIVE_RECON' && dispatchReason === 'TARGETED_REASSESSMENT_REVISIT';
+    const storedRecon = targetedLiveRevisit ? null : (member.activityRecon?.reassessmentNeedsFacebook ? member.activityRecon : null);
     const storedCoverage = storedRecon?.inactivityAssessment?.coverage || {};
     const completedControlTypes = [
       ...(storedCoverage.commentsSurface?.observed ? ['COMMENTS'] : []),
       ...(storedCoverage.groupPostsSurface?.observed ? ['POSTS'] : [])
     ];
-    await root.db.put('members', { ...member, profileUrl: url, activityReconState: 'INSPECTING_ACTIVITY' });
+    const queuedIntent = targetedLiveRevisit ? { ...(member.revisitIntent || {}), required: true, mode: 'LIVE_RECON', state: 'REVISIT_QUEUED', reason: dispatchReason, queuedAt: startedAt } : member.revisitIntent;
+    const { dispatchMode: _dispatchMode, dispatchReason: _dispatchReason, ...memberRecord } = member;
+    await root.db.put('members', { ...memberRecord, profileUrl: url, activityReconState: 'INSPECTING_ACTIVITY', ...(queuedIntent ? { revisitIntent: queuedIntent } : {}) });
     Object.assign(session, {
       status: 'running', currentMemberKey: member.key, currentDisplayName: member.displayName,
       currentMemberId: member.memberId || null, currentGroupName: group?.name || null,
       currentProfileUrl: url, inspectionStartedAt: startedAt, routeNavigationStartedAt: startedAt,
       currentRoute: url,
+      currentQueueItem: { memberKey: member.key, dispatchMode: requestedDispatchMode, dispatchReason },
+      requestedDispatchMode, actualDispatchMode: null,
+      dispatch: { requestedMode: requestedDispatchMode, actualMode: null, reason: dispatchReason, source: targetedLiveRevisit ? 'TARGETED_REASSESSMENT_REVISIT' : 'NORMAL_RECON_QUEUE', state: targetedLiveRevisit ? 'REVISIT_QUEUED' : 'QUEUED', queuedAt: startedAt },
       routesVisited: storedRecon?.routesVisited || [], routesPending: [],
       surfacesObserved: storedRecon?.surfacesObserved || [],
       surfaceAttempts: [...(storedCoverage.surfacesAttempted || []), { route: new URL(url).pathname, status: 'pending', reason: storedRecon ? 'Canonical refresh for missing live coverage' : null }],
@@ -475,7 +548,7 @@
     await saveSession(session);
     await eligibleQueue();
     state.currentMember = { key: member.key, displayName: member.displayName, profileUrl: url };
-    setStage(`Opening ${member.displayName} in the dedicated inspection tab…`, { running: true, paused: false });
+    setStage(targetedLiveRevisit ? `Queued for live revisit: opening ${member.displayName}…` : `Opening ${member.displayName} in the dedicated inspection tab…`, { running: true, paused: false });
     const settings = await root.db.getSettings();
     const response = await chrome.runtime.sendMessage({ type: 'NAVIGATE_INSPECTION_TAB', tabId: session.inspectionTabId, url, active: settings.inspectionTabBehavior === 'visible' });
     if (!response?.ok) throw new Error(response?.error || 'Could not open inspection tab');
@@ -583,12 +656,15 @@
     const members = (await root.db.getAll('members')).filter((member) => {
       const stored = classifications.get(member.key);
       const storedEvidence = storedPositiveEvidence(member, stored);
+      const storedUnresolved = root.classifier.unresolvedAuthorshipEvidence?.(member.activityRecon?.surfacesObserved || []).found === true || member.activityRecon?.inactivityAssessment?.unresolvedAuthorshipEvidenceFound === true || stored?.inactivityAssessment?.unresolvedAuthorshipEvidenceFound === true;
+      if ((member.activityReconState === 'INACTIVE_CANDIDATE' || stored?.classification === 'INACTIVE_CANDIDATE') && !storedUnresolved) return false;
+      if (member.revisitIntent?.required === true) return false;
       const unknown = member.activityReconState === 'UNKNOWN_ACTIVITY' || member.activityReconState === 'NO_ACTIVITY_EVIDENCE_YET';
       const policyChanged = stored?.activityInspected && stored.inactivityRecencyDays !== settings.inactivityRecencyDays;
       const queuedByPriorReassessment = member.activityReconState === 'AWAITING_ACTIVITY_RECON' && member.activityRecon?.reassessmentUsedStoredEvidence === true;
       const scopeRepairRequired = storedEvidence.some(root.classifier.scopeRepairNeeded);
       const hasStoredReconMaterial = Boolean(member.activityRecon?.surfacesObserved?.length || storedEvidence.length);
-      return member.groupKey === key && member.eligibleForActivityReview === true && (unknown || policyChanged || queuedByPriorReassessment || scopeRepairRequired) && hasStoredReconMaterial;
+      return member.groupKey === key && member.eligibleForActivityReview === true && (unknown || policyChanged || queuedByPriorReassessment || scopeRepairRequired || storedUnresolved) && hasStoredReconMaterial;
     });
     const totals = { examined: 0, reassessedActive: 0, reassessedInactiveCandidates: 0, reassessedUnknown: 0, reassessedErrors: 0, queuedForFacebookRevisit: 0, repairedLegacyScopes: 0 };
     for (const member of members) {
@@ -604,6 +680,11 @@
       totals.repairedLegacyScopes += assessment.scopeRepairs?.filter((repair) => repair.repairedSourceWindowDays !== null).length || 0;
       const revisitDecision = root.classifier.reassessmentNeedsFacebook(assessment);
       const needsRevisit = revisitDecision.needed;
+      const revisitFailureCode = storedRevisitFailureCode(member) || (assessment.recencyAssessment?.undatedPositiveActivityFound ? 'STORED_REASSESSMENT_INSUFFICIENT' : null);
+      const revisitIntent = needsRevisit ? {
+        required: true, mode: 'LIVE_RECON', state: 'REVISIT_REQUIRED', reason: 'TARGETED_REASSESSMENT_REVISIT', detail: revisitFailureCode || revisitDecision.reason,
+        requestedAt: now(), failureCode: revisitFailureCode
+      } : { ...(member.revisitIntent || {}), required: false, state: 'STORED_REASSESSMENT_COMPLETE', resolvedAt: now() };
       const reconState = assessment.classification === 'ACTIVE' ? 'ACTIVE_EVIDENCE_FOUND' : assessment.classification === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : assessment.classification === 'ERROR' ? 'INSPECTION_ERROR' : needsRevisit ? 'AWAITING_ACTIVITY_RECON' : 'UNKNOWN_ACTIVITY';
       totals[assessment.classification === 'ACTIVE' ? 'reassessedActive' : assessment.classification === 'INACTIVE_CANDIDATE' ? 'reassessedInactiveCandidates' : assessment.classification === 'ERROR' ? 'reassessedErrors' : 'reassessedUnknown'] += 1;
       if (needsRevisit) totals.queuedForFacebookRevisit += 1;
@@ -614,17 +695,19 @@
         reassessedAt: assessedAt, reassessmentUsedStoredEvidence: true, reassessmentNeedsFacebook: needsRevisit,
         reassessmentMissingActivityTypes: revisitDecision.missingActivityTypes,
         reassessmentPotentialScore: revisitDecision.potentialScore,
-        reassessmentRevisitReason: revisitDecision.reason, reason: assessment.reason
+        reassessmentRevisitReason: revisitDecision.reason, reason: assessment.reason,
+        dispatch: { requestedMode: needsRevisit ? 'LIVE_RECON' : 'STORED_REASSESSMENT', actualMode: 'STORED_REASSESSMENT', reason: needsRevisit ? 'TARGETED_REASSESSMENT_REVISIT' : 'STORED_EVIDENCE_SUFFICIENT', state: needsRevisit ? 'REVISIT_REQUIRED' : 'STORED_REASSESSMENT_COMPLETE', at: assessedAt }
       };
       const updatedInspection = { ...(member.activityInspection || {}), method: 'stored_surface_inactivity_reassessment', classification: assessment.classification, reason: assessment.reason, evidence, inactivityAssessment: assessment, completedAt: needsRevisit ? null : (member.activityInspection?.completedAt || assessedAt) };
       await root.db.put('members', {
         ...member, eligibilityEvaluatedAt: assessedAt, eligibilityEvaluationDate: root.classifier.shiftCalendarMonths(new Date(), 0),
         activityRecon: updatedRecon, activityReconState: reconState, activityInspection: updatedInspection,
-        activityInspectionStatus: needsRevisit ? 'AWAITING_RECON' : 'COMPLETE'
+        activityInspectionStatus: needsRevisit ? 'AWAITING_RECON' : 'COMPLETE', revisitIntent
       });
       await root.db.put('classifications', {
         ...(previous || {}), key: member.key, memberKey: member.key, groupKey: member.groupKey, displayName: member.displayName,
         classification: assessment.classification, method: 'stored_surface_inactivity_reassessment', reason: assessment.reason, evidence,
+        dispatch: updatedRecon.dispatch,
         inactivityScore: assessment.inactivityScore, inactivityConfidence: assessment.confidence, minimumCoverageMet: assessment.minimumCoverageMet,
         inactivityRecencyDays: settings.inactivityRecencyDays, recencyAssessment: assessment.recencyAssessment,
         inactivityAssessment: assessment, activityInspected: !needsRevisit, inspectedAt: needsRevisit ? null : assessedAt,
@@ -640,7 +723,7 @@
       const decision = await root.db.get('manualDecisions', member.key);
       const conflict = root.classifier.manualDecisionConflict(assessment.classification, decision);
       if (conflict) await root.db.put('manualDecisions', { ...decision, conflict: { ...conflict, detectedAt: assessedAt }, updatedAt: assessedAt });
-      await root.db.put('diagnostics', { at: assessedAt, severity: 'stored_scope_reassessment', memberKey: member.key, displayName: member.displayName, usedStoredEvidence: true, queuedForFacebookRevisit: needsRevisit, revisitDecision, scopeRepairs: assessment.scopeRepairs || [], assessment });
+      await root.db.put('diagnostics', { at: assessedAt, severity: 'stored_scope_reassessment', memberKey: member.key, displayName: member.displayName, usedStoredEvidence: true, queuedForFacebookRevisit: needsRevisit, revisitIntent, dispatch: updatedRecon.dispatch, revisitDecision, scopeRepairs: assessment.scopeRepairs || [], assessment });
     }
     const refreshed = await root.scanner.refreshCounts();
     Object.assign(totals, refreshed.totals);
@@ -649,7 +732,7 @@
       inactivityRecencyDays: settings.inactivityRecencyDays, totals
     });
     await eligibleQueue();
-    setStage(`Reassessed ${totals.examined} stored results under the ${settings.inactivityRecencyDays}-day policy and repaired ${totals.repairedLegacyScopes} legacy scope record(s). Current totals: ${totals.active} active, ${totals.inactiveCandidates} candidates, ${totals.unknown} unknown; ${totals.queuedForFacebookRevisit} newly queued for additional Facebook coverage.`);
+    setStage(`Reassessed ${totals.examined} stored results under the ${settings.inactivityRecencyDays}-day policy and repaired ${totals.repairedLegacyScopes} legacy scope record(s). Current totals: ${totals.active} active, ${totals.inactiveCandidates} candidates, ${totals.unknown} unknown; ${totals.queuedForFacebookRevisit} queued for live revisit.`);
     return totals;
   }
 
@@ -764,5 +847,5 @@
     if (member && session) await finishWorker(member, session, 'INSPECTION_ERROR', reason);
   }
 
-  root.activityRecon = { events, state: () => structuredClone(state), initContext, runInspectionWorker, failWorker, eligibleQueue, inspectNext, startQueue, pause, resume, openCurrent, skipCurrent, handleInspectionResult, reassessExistingUnknowns, continueInspectionPage, returnToControlTab, handlePageRouteChange, logInitialization, setInitializationStatus, resetLocalState };
+  root.activityRecon = { events, state: () => structuredClone(state), initContext, runInspectionWorker, failWorker, eligibleQueue, inspectNext, startQueue, pause, resume, openCurrent, skipCurrent, handleInspectionResult, reassessExistingUnknowns, continueInspectionPage, returnToControlTab, handlePageRouteChange, logInitialization, setInitializationStatus, resetLocalState, dispatchModeForMember, dispatchReasonForMember, queueItemForMember, isQueueEligibleMember, hasPendingLiveRevisit, storedRevisitFailureCode };
 })();

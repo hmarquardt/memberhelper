@@ -292,7 +292,8 @@
 
   function stableEvidenceKey(item) {
     const value = item?.value === undefined ? '' : JSON.stringify(item.value);
-    return `${cleanText(item?.type).toLowerCase()}|${cleanText(item?.source).toLowerCase()}|${cleanText(item?.description).toLowerCase()}|${value}`;
+    const activityContainer = /^AUTHORED_GROUP_(?:POST|COMMENT)$/.test(item?.type || '') ? cleanText(item?.logicalActivityContainer).toLowerCase() : '';
+    return `${cleanText(item?.type).toLowerCase()}|${cleanText(item?.source).toLowerCase()}|${cleanText(item?.description).toLowerCase()}|${value}|${activityContainer}`;
   }
 
   function dedupeEvidence(items) {
@@ -659,6 +660,216 @@
     return null;
   }
 
+  const CARD_AUTHORSHIP_PATTERN = /\bposted to\b|\bactions for this post by\b|\breceived\s+\d+\s+(?:comments?|reactions?)\s+on\s+(?:her|his|their)\s+comment\b|\bcomment by\b|(?:'s|’s)\s+comment\b/i;
+  const CARD_TIMESTAMP_PATTERN = /^(?:\d+\s*[hdw]|today|yesterday)$/i;
+  const CARD_DATE_PATTERN = /\b(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{1,2}(?:,?\s+\d{4})?(?:\s+at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?)?|\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2}(?:T[^\s]+)?)\b/i;
+
+  function timestampCandidateValue(value) {
+    const text = cleanText(value);
+    if (CARD_TIMESTAMP_PATTERN.test(text)) return text;
+    return text.match(CARD_DATE_PATTERN)?.[0] || null;
+  }
+
+  function timestampCandidatesInCard(card) {
+    const records = [];
+    const seen = new Set();
+    const add = (raw, source) => {
+      const value = source === 'data_utime' ? cleanText(raw) : timestampCandidateValue(raw);
+      if (!value) return;
+      const key = `${source}|${value.toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      records.push({ raw: value.slice(0, 120), source, association: 'SAME_ACTIVITY_CARD' });
+    };
+    for (const node of [...card.querySelectorAll('[data-utime], time, abbr, a, span')].filter(isVisible).slice(0, 500)) {
+      add(node.getAttribute('data-utime'), 'data_utime');
+      add(node.getAttribute('datetime'), 'datetime');
+      add(node.getAttribute('aria-label'), 'aria_label');
+      add(node.getAttribute('title'), 'title');
+      add(node.textContent, 'visible_text');
+    }
+    return records.slice(0, 20);
+  }
+
+  function logicalActivityCard(node) {
+    const explicit = node.closest?.('article, [role="article"]');
+    let ancestor = node.parentElement;
+    for (let depth = 0; ancestor && depth < 10; depth += 1, ancestor = ancestor.parentElement) {
+      if (ancestor.matches?.('[role="main"], main, body')) break;
+      const text = cleanText(ancestor.innerText || ancestor.textContent);
+      if (text.length > 20000) break;
+      if (text.length >= 10 && timestampCandidatesInCard(ancestor).length) return { node: ancestor, method: ancestor === explicit ? (explicit.matches('article') ? 'ARTICLE_ELEMENT' : 'ARIA_ARTICLE') : 'SMALLEST_ACTIVITY_SUBTREE' };
+      if (ancestor === explicit) break;
+    }
+    if (explicit && isVisible(explicit)) return { node: explicit, method: explicit.matches('article') ? 'ARTICLE_ELEMENT' : 'ARIA_ARTICLE' };
+    return null;
+  }
+
+  function cardAncestorDiagnostics(node) {
+    const summary = [];
+    let current = node?.parentElement;
+    for (let depth = 0; current && depth < 8; depth += 1, current = current.parentElement) {
+      const candidates = timestampCandidatesInCard(current);
+      const href = [...current.querySelectorAll?.('a[href]') || []].find((anchor) => /\/groups\/|permalink|comment|story_fbid|posts?/i.test(anchor.getAttribute('href') || ''));
+      summary.push({ tag: String(current.tagName || '').slice(0, 20), role: cleanText(current.getAttribute?.('role')).slice(0, 40) || null, hasTimestampCandidate: candidates.length > 0, hasPostHref: Boolean(href) });
+      if (current.matches?.('[role="main"], main, body')) break;
+    }
+    return summary.slice(0, 8);
+  }
+
+  function captureActivityCards(observedAt = new Date().toISOString()) {
+    const main = document.querySelector('[role="main"], main');
+    if (!main) return [];
+    // Keep the originating node attached to each live candidate until the
+    // authorship/card/timestamp pipeline has completed.  The bounded div/li
+    // additions cover Facebook feed units whose attribution is not exposed
+    // through a heading, button, link, or span.
+    const markerNodes = [...main.querySelectorAll('h1, h2, h3, [role="heading"], button, [role="button"], a, [aria-label], article, [role="article"], div, li, span')]
+      .filter(isVisible).slice(0, 6000).map((node) => ({ node, text: controlLabel(node) }))
+      .filter((item) => item.text && item.text.length <= 1600 && CARD_AUTHORSHIP_PATTERN.test(item.text));
+    const byContainer = new Map();
+    const unboundAuthorshipDiagnostics = [];
+    const liveAuthorshipCandidates = [];
+    for (const marker of markerNodes) {
+      const markerType = /comment/i.test(marker.text) && !/post by/i.test(marker.text) ? 'COMMENT' : 'POST';
+      liveAuthorshipCandidates.push({ text: marker.text.slice(0, 320), node: marker.node, activityType: markerType });
+      const commentContainer = markerType === 'COMMENT'
+        ? marker.node.closest?.('[role="comment"], [data-comment-id], [data-testid*="comment"]')
+        : null;
+      const card = commentContainer && isVisible(commentContainer)
+        ? { node: commentContainer, method: 'COMMENT_CONTAINER' }
+        : logicalActivityCard(marker.node);
+      if (!card) {
+        unboundAuthorshipDiagnostics.push({ marker: marker.text.slice(0, 240), originNode: marker.node, originElementPresent: true, ancestorCandidates: cardAncestorDiagnostics(marker.node) });
+        continue;
+      }
+      const commentScoped = markerType === 'COMMENT' && Boolean(
+        card.node.getAttribute?.('data-comment-id') || /comment/i.test(card.node.getAttribute?.('data-testid') || '') ||
+        card.node.matches?.('[role="comment"]') || [...card.node.querySelectorAll?.('a[href]') || []].some((anchor) => /comment/i.test(anchor.getAttribute('href') || ''))
+      );
+      const timestampCandidates = markerType === 'COMMENT' && card.method !== 'SMALLEST_ACTIVITY_SUBTREE' && !commentScoped ? [] : timestampCandidatesInCard(card.node);
+      const stableHref = [...card.node.querySelectorAll?.('a[href]') || []]
+        .map((anchor) => anchor.getAttribute('href') || '')
+        .find((href) => /\/groups\/|permalink|comment|story_fbid|posts?/i.test(href)) || '';
+      const logicalActivityCardId = `${markerType}|${compactHash(`${stableHref}|${marker.text}|${timestampCandidates.map((item) => `${item.source}:${item.raw}`).join('|')}`)}`;
+      const existing = byContainer.get(card.node) || {
+        logicalActivityContainer: `activity-card:${logicalActivityCardId}`, logicalActivityCardId, logicalActivityCardType: markerType,
+        containerRole: card.node.getAttribute('role') || card.node.tagName?.toLowerCase() || null,
+        containerBindingMethod: card.method, cardBindingMethod: 'AUTHORSHIP_NODE_ANCESTOR', originElementPresent: true, authorshipNodeFound: true,
+        sourceNode: marker.node, cardNode: card.node, ancestorCandidates: cardAncestorDiagnostics(marker.node), authorshipMarkers: [], timestampCandidates: [], observedAt
+      };
+      if (!existing.authorshipMarkers.some((item) => item.text === marker.text)) existing.authorshipMarkers.push({ text: marker.text.slice(0, 320), activityType: markerType });
+      existing.timestampCandidates = timestampCandidates;
+      existing.cardTextExcerpt = cleanText([...existing.authorshipMarkers.map((item) => item.text), ...existing.timestampCandidates.map((item) => item.raw)].join(' | ')).slice(0, 800);
+      byContainer.set(card.node, existing);
+    }
+    const cards = [...byContainer.values()].slice(0, 40);
+    cards.unboundAuthorshipDiagnostics = unboundAuthorshipDiagnostics.slice(0, 12);
+    cards.liveAuthorshipCandidates = liveAuthorshipCandidates.slice(0, 80);
+    return cards;
+  }
+
+  function authoredEvidenceMarker(record = {}) {
+    const description = cleanText(record.description || '');
+    const quoted = description.match(/[“"](.+?)[”"]/)?.[1];
+    return cleanText(quoted || description.replace(/^Facebook (?:displayed|exposed comment control)\s*/i, ''));
+  }
+
+  function storedLineActivityCards(surface = {}) {
+    const observedAt = surface.observedAt || null;
+    return (surface.relevantVisibleText || []).filter((line) => CARD_AUTHORSHIP_PATTERN.test(line)).map((line) => {
+      const candidates = [];
+      const explicit = cleanText(line).match(CARD_DATE_PATTERN)?.[0] || null;
+      const compact = cleanText(line).match(/\b(?:\d+\s*[hdw]|today|yesterday)\b/i)?.[0] || null;
+      if (explicit) candidates.push({ raw: explicit, source: 'visible_text', association: 'SAME_ACTIVITY_CARD' });
+      if (compact && compact !== explicit) candidates.push({ raw: compact, source: 'visible_text', association: 'SAME_ACTIVITY_CARD' });
+      return {
+        logicalActivityContainer: `stored-line-card:${compactHash(line)}`, containerRole: null,
+        containerBindingMethod: 'STORED_SAME_LINE_CONTEXT',
+        authorshipMarkers: [{ text: cleanText(line).slice(0, 320), activityType: /comment/i.test(line) && !/post by/i.test(line) ? 'COMMENT' : 'POST' }],
+        timestampCandidates: candidates, observedAt, cardTextExcerpt: cleanText(line).slice(0, 500)
+      };
+    }).filter((card) => card.timestampCandidates.length);
+  }
+
+  function enrichAuthoredEvidenceTimestamp(record, surfaces = [], options = {}) {
+    if (!['AUTHORED_GROUP_POST', 'AUTHORED_GROUP_COMMENT'].includes(record?.type)) return record;
+    if (record.activityAt && record.activityTimestampDiagnostics) return record;
+    const marker = normalizeIdentityText(authoredEvidenceMarker(record));
+    const activityType = record.type === 'AUTHORED_GROUP_COMMENT' ? 'COMMENT' : 'POST';
+    const liveSurface = surfaces.some((surface) => surface.liveDomAvailable === true);
+    const liveBindingDiagnostics = surfaces.flatMap((surface) => surface.activityCardBindingDiagnostics || [])
+      .find((item) => normalizeIdentityText(item.marker).includes(marker) || marker.includes(normalizeIdentityText(item.marker)));
+    const liveCard = record.liveActivityCard || null;
+    if (liveCard) {
+      const resolved = root.classifier?.resolveActivityCardTimestamp?.(liveCard, { activityEvidenceType: record.type, parsedAt: options.parsedAt });
+      const liveDiagnostics = {
+        path: 'LIVE_DOM_CARD', evidenceType: record.type, originElementPresent: liveCard.originElementPresent !== false, authorshipAccepted: true, authorshipNodeFound: liveCard.authorshipNodeFound !== false,
+        cardMatched: true, cardBindingMethod: liveCard.cardBindingMethod || 'AUTHORSHIP_NODE_ANCESTOR', logicalActivityCardId: liveCard.logicalActivityCardId || liveCard.logicalActivityContainer || null,
+        timestampExtractionAttempted: true, timestampCandidateCount: (liveCard.timestampCandidates || []).length,
+        ...(resolved?.diagnostics || {})
+      };
+      const { liveActivityCard: _liveActivityCard, ...serialized } = record;
+      if (!resolved?.selected) return {
+        ...serialized, originElementPresent: liveCard.originElementPresent !== false, logicalActivityContainer: liveCard.logicalActivityContainer, logicalActivityCardId: liveCard.logicalActivityCardId || null,
+        timestampExtractionAttempted: true, timestampExtractionPath: 'LIVE_DOM_CARD', cardMatched: true,
+        cardBindingMethod: liveCard.cardBindingMethod || 'AUTHORSHIP_NODE_ANCESTOR', timestampCandidates: (liveCard.timestampCandidates || []).slice(0, 20),
+        activityTimestampDiagnostics: { ...liveDiagnostics, timestampResolutionStatus: 'NO_CARD_LOCAL_TIMESTAMP' }
+      };
+      return {
+        ...serialized, ...resolved.selected, originElementPresent: liveCard.originElementPresent !== false, activityType: activityType.toLowerCase(),
+        logicalActivityContainer: liveCard.logicalActivityContainer, logicalActivityCardId: liveCard.logicalActivityCardId || null,
+        timestampExtractionAttempted: true, timestampExtractionPath: 'LIVE_DOM_CARD', cardMatched: true,
+        cardBindingMethod: liveCard.cardBindingMethod || 'AUTHORSHIP_NODE_ANCESTOR', timestampCandidates: (liveCard.timestampCandidates || []).slice(0, 20),
+        activityTimestampDiagnostics: liveDiagnostics
+      };
+    }
+    const rawCards = surfaces.flatMap((surface) => {
+      const cards = surface.activityCards?.length ? surface.activityCards : storedLineActivityCards(surface);
+      return cards.map((card) => ({ ...card, surfaceRoute: surface.route }));
+    });
+    const allCards = [...rawCards.reduce((byCard, card) => {
+      const key = card.logicalActivityContainer || `${(card.authorshipMarkers || []).map((item) => `${item.activityType}:${normalizeIdentityText(item.text)}`).join('|')}|${(card.timestampCandidates || []).map((item) => `${item.source}:${item.raw}`).join('|')}`;
+      if (!byCard.has(key)) byCard.set(key, card);
+      return byCard;
+    }, new Map()).values()];
+    const matches = allCards.filter((card) => {
+      if (record.logicalActivityContainer) return card.logicalActivityContainer === record.logicalActivityContainer;
+      return (card.authorshipMarkers || []).some((item) => item.activityType === activityType && (() => {
+        const cardMarker = normalizeIdentityText(item.text);
+        return marker && cardMarker && (marker.includes(cardMarker) || cardMarker.includes(marker));
+      })());
+    });
+    if (matches.length !== 1) return {
+      ...record,
+      timestampExtractionAttempted: true, timestampExtractionPath: liveSurface ? 'LIVE_DOM' : 'STORED', cardMatched: false,
+      activityTimestampDiagnostics: {
+        path: liveSurface ? 'LIVE_DOM' : 'STORED', activityEvidenceType: record.type, authorshipAccepted: true, authorshipNodeFound: false,
+        cardMatched: false, failureCode: liveSurface ? 'LIVE_ACTIVITY_CARD_NOT_BOUND' : 'STORED_ACTIVITY_CARD_CONTEXT_UNAVAILABLE', timestampCandidates: [], selectedTimestampRaw: null,
+        selectedActivityAt: null, bindingMethod: 'SAME_ACTIVITY_CARD',
+        reason: matches.length > 1 ? 'Multiple logical activity cards matched the authorship evidence' : liveSurface ? 'Live authorship evidence was accepted but no logical activity card was bound' : 'Stored activity-card context was unavailable for reassessment',
+        ancestorCandidates: liveSurface ? (liveBindingDiagnostics?.ancestorCandidates || []) : []
+      }
+    };
+    const card = matches[0];
+    const resolved = root.classifier?.resolveActivityCardTimestamp?.(card, { activityEvidenceType: record.type, parsedAt: options.parsedAt });
+    if (!resolved?.selected) return {
+      ...record, logicalActivityContainer: card.logicalActivityContainer, timestampExtractionAttempted: true, timestampExtractionPath: liveSurface ? 'LIVE_DOM_CARD' : 'STORED_CARD_CONTEXT', cardMatched: true,
+      timestampCandidates: (card.timestampCandidates || []).slice(0, 20),
+      activityTimestampDiagnostics: { path: liveSurface ? 'LIVE_DOM_CARD' : 'STORED_CARD_CONTEXT', ...(resolved?.diagnostics || { activityEvidenceType: record.type, cardMatched: true, timestampCandidates: [], selectedTimestampRaw: null, selectedActivityAt: null, bindingMethod: 'SAME_ACTIVITY_CARD', reason: 'Timestamp resolver was unavailable' }), timestampResolutionStatus: 'NO_CARD_LOCAL_TIMESTAMP' }
+    };
+    return {
+      ...record, ...resolved.selected, activityType: activityType.toLowerCase(),
+      logicalActivityContainer: card.logicalActivityContainer, timestampExtractionAttempted: true, timestampExtractionPath: liveSurface ? 'LIVE_DOM_CARD' : 'STORED_CARD_CONTEXT', cardMatched: true,
+      timestampCandidates: (card.timestampCandidates || []).slice(0, 20),
+      activityTimestampDiagnostics: { path: liveSurface ? 'LIVE_DOM_CARD' : 'STORED_CARD_CONTEXT', ...resolved.diagnostics }
+    };
+  }
+
+  function enrichAuthoredEvidenceTimestamps(records = [], surfaces = [], options = {}) {
+    return records.map((record) => enrichAuthoredEvidenceTimestamp(record, surfaces, options));
+  }
+
   function inspectGroupMemberSurface(member) {
     const currentUrl = new URL(location.href);
     const currentRoute = groupScopedMemberRouteInfo(currentUrl.toString());
@@ -715,6 +926,8 @@
     const scope = assessActivityScope(combined);
     const activityDateCandidates = [...new Set([...document.querySelectorAll('[role="main"] time, [role="main"] abbr, [role="main"] a[aria-label], [role="main"] span[aria-label]')]
       .filter(isVisible).map((node) => cleanText(node.getAttribute('aria-label') || node.textContent)).map((text) => text.match(activityDatePattern)?.[0] || null).filter(Boolean))].slice(0, 50);
+    const observedAt = new Date().toISOString();
+    const activityCards = captureActivityCards(observedAt);
     return {
       label: currentRoute?.subroute || 'group-scoped member profile', route: currentUrl.pathname, heading: headings[0] || null, headings,
       semanticControls, candidateRoutes: routes, relevantVisibleText: relevantLines, sectionContexts, activity: observation.activity,
@@ -725,7 +938,7 @@
         inferred: [],
         unknown: ['Whether this surface covers all group participation', 'Whether results are ranked, selected, filtered, or time-bounded unless explicitly stated', 'Whether absent activity types are represented elsewhere']
       },
-      activityDateCandidates
+      activityDateCandidates, activityCards, liveAuthorshipCandidates: activityCards.liveAuthorshipCandidates || [], activityCardBindingDiagnostics: activityCards.unboundAuthorshipDiagnostics || [], observedAt, liveDomAvailable: true
     };
   }
 
@@ -735,6 +948,7 @@
 
   function evaluatePositiveActivityEvidence(surface, member, group) {
     const evidence = [];
+    const diagnostics = [];
     const candidates = [];
     const route = groupScopedMemberRouteInfo(surface.route || '');
     const expectedGroup = String(group?.id || group?.urlKey || member?.groupKey || '');
@@ -743,8 +957,18 @@
     const normalizedMember = normalizeIdentityText(memberName);
     const firstName = normalizedMember.split(/\s+/).filter(Boolean)[0] || '';
     const add = (candidate, accepted, reason, record = null) => {
-      candidates.push({ ...candidate, identityMatch: candidate.identityMatch ?? null, groupMatch, accepted, reason: accepted ? null : reason, evidenceType: record?.type || null });
-      if (accepted && record) evidence.push(record);
+      const provenance = candidate.provenance || (record?.liveActivityCard ? 'LIVE_ELEMENT' : surface.liveDomAvailable === true ? 'LIVE_TEXT_FALLBACK' : 'STORED_SERIALIZED');
+      candidates.push({ ...candidate, provenance, candidateProvenance: candidate.candidateProvenance || provenance, identityMatch: candidate.identityMatch ?? null, groupMatch, accepted, acceptedForPositiveEvidence: accepted, rejectionCode: candidate.rejectionCode || candidate.failureCode || null, reason: accepted ? null : reason, evidenceType: record?.type || null });
+      if (accepted && record) evidence.push(enrichAuthoredEvidenceTimestamp(record, [surface]));
+      if (!accepted && candidate.failureCode && surface.liveDomAvailable === true) diagnostics.push({
+        type: 'LIVE_BINDING_DIAGNOSTIC', candidate: candidate.candidate, provenance, candidateProvenance: provenance, evidenceType: candidate.evidenceType || null,
+        activityTimestampDiagnostics: {
+          path: 'LIVE_DOM', authorshipPatternMatched: true, acceptedForPositiveEvidence: false, originElementPresent: candidate.originElementPresent === true,
+          authorshipNodeFound: candidate.originElementPresent === true, cardMatched: false, identityMatch: candidate.identityMatch === true, groupMatch,
+          failureCode: candidate.failureCode,
+          timestampExtractionAttempted: false, timestampCandidates: [], selectedTimestampRaw: null, selectedActivityAt: null
+        }
+      });
     };
     const countPattern = /\b(\d[\d,.]*)\s+(posts?|comments?|reactions?|likes?)\b/gi;
     const canonical = Boolean(route && !route.subroute);
@@ -785,31 +1009,104 @@
         });
       }
     }
-    const observedText = [...(surface.headings || []), ...(surface.relevantVisibleText || []), ...(surface.semanticControls || []).map((item) => item.ariaLabel || item.label).filter(Boolean)];
+    const cardMarkerKeys = new Set();
+    const liveCandidateFor = (text, activityType) => {
+      if (surface.liveDomAvailable !== true) return null;
+      const normalized = normalizeIdentityText(text);
+      return (surface.liveAuthorshipCandidates || []).find((candidate) => candidate.activityType === activityType && (() => {
+        const candidateText = normalizeIdentityText(candidate.text);
+        return candidateText && (candidateText === normalized || candidateText.includes(normalized) || normalized.includes(candidateText));
+      })()) || null;
+    };
+    const liveCardFor = (candidate) => {
+      if (!candidate) return null;
+      const candidateText = normalizeIdentityText(candidate.text);
+      return (surface.activityCards || []).find((card) => card.sourceNode === candidate.node || (card.authorshipMarkers || []).some((marker) => {
+        const markerText = normalizeIdentityText(marker.text);
+        return markerText && (markerText === candidateText || markerText.includes(candidateText) || candidateText.includes(markerText));
+      })) || null;
+    };
+    const liveBinding = (text, activityType) => {
+      if (surface.liveDomAvailable !== true) return { accepted: true, candidate: null, card: null };
+      const candidate = liveCandidateFor(text, activityType);
+      if (!candidate) return { accepted: false, candidate: null, card: null, failureCode: 'LIVE_TEXT_ONLY_AUTHORSHIP_REJECTED' };
+      if (!candidate.node) return { accepted: false, candidate, card: null, failureCode: 'LIVE_AUTHORSHIP_ACCEPTED_WITHOUT_ORIGIN_ELEMENT' };
+      const card = liveCardFor(candidate);
+      if (!card) return { accepted: false, candidate, card: null, failureCode: 'LIVE_ACTIVITY_CARD_NOT_BOUND' };
+      return { accepted: true, candidate, card };
+    };
+    const liveRecord = (base, type, binding) => binding.candidate === null
+      ? { ...base, candidateProvenance: 'STORED_SERIALIZED', originElementPresent: false }
+      : binding.accepted && binding.card ? { ...base, liveActivityCard: binding.card } : null;
+    for (const card of surface.activityCards || []) {
+      for (const marker of card.authorshipMarkers || []) {
+        const text = cleanText(marker.text);
+        const normalized = normalizeIdentityText(text);
+        if (!text) continue;
+        cardMarkerKeys.add(normalized);
+        if (/\bposted to\b/i.test(text)) {
+          const identityMatch = normalized.startsWith(`${normalizedMember} posted to `);
+          const normalizedGroup = normalizeIdentityText(group?.name || '');
+          const namedGroupMatch = groupMatch && Boolean(normalizedGroup && normalized.includes(` posted to ${normalizedGroup}`));
+          add({ candidate: text, context: 'Group post activity card', identityMatch, groupNameMatch: namedGroupMatch }, identityMatch && namedGroupMatch,
+            !identityMatch ? 'Post attribution did not match the inspected member' : 'Displayed group name did not match the current group',
+            { type: 'AUTHORED_GROUP_POST', confidence: 'explicit', candidateProvenance: 'LIVE_ELEMENT', originElementPresent: true, logicalActivityContainer: card.logicalActivityContainer, liveActivityCard: card, description: `Facebook displayed “${text}”`, source: 'group-scoped member profile' });
+        } else if (/\bactions for this post by\b/i.test(text)) {
+          const attributed = normalizeIdentityText(text.replace(/^.*?actions for this post by\s*/i, ''));
+          const identityMatch = attributed === normalizedMember || attributed.startsWith(`${normalizedMember} `);
+          add({ candidate: text, context: 'Group Posts activity card', identityMatch }, identityMatch && groupMatch,
+            !identityMatch ? 'Post action attribution did not match the inspected member' : 'Route did not match the current group',
+            { type: 'AUTHORED_GROUP_POST', confidence: 'explicit', candidateProvenance: 'LIVE_ELEMENT', originElementPresent: true, logicalActivityContainer: card.logicalActivityContainer, liveActivityCard: card, description: `Facebook displayed “${text}”`, source: 'Group Posts activity surface' });
+        } else {
+          const receivedOnComment = normalized.match(/^(.+?) received \d+ (?:comment|comments|reaction|reactions) on (?:her|his|their) comment\b/);
+          const directComment = normalized.includes(`by ${normalizedMember}`) || normalized.includes(`${normalizedMember}'s comment`);
+          if (receivedOnComment || directComment) {
+            const subject = receivedOnComment?.[1];
+            const identityMatch = directComment || subject === normalizedMember || (firstName.length >= 2 && subject === firstName);
+            add({ candidate: text, context: 'Member comment activity card', identityMatch }, identityMatch && groupMatch,
+              !identityMatch ? 'Comment attribution did not match the inspected member' : 'Route did not match the current group',
+              { type: 'AUTHORED_GROUP_COMMENT', confidence: 'explicit', candidateProvenance: 'LIVE_ELEMENT', originElementPresent: true, logicalActivityContainer: card.logicalActivityContainer, liveActivityCard: card, description: `Facebook displayed “${text}”`, source: surface.label || 'group-scoped member activity surface' });
+          }
+        }
+      }
+    }
+    const observedText = [
+      ...(surface.headings || []),
+      ...(surface.relevantVisibleText || []),
+      ...(surface.sectionContexts || []).map((item) => item.text).filter(Boolean),
+      ...(surface.semanticControls || []).map((item) => item.ariaLabel || item.label).filter(Boolean)
+    ];
     for (const text of observedText) {
       const normalized = normalizeIdentityText(text);
-      if (/\bposted to\b/i.test(text)) {
+      const cardBound = cardMarkerKeys.has(normalized);
+      if (!cardBound && /\bposted to\b/i.test(text)) {
         const identityMatch = normalized.startsWith(`${normalizedMember} posted to `);
         const normalizedGroup = normalizeIdentityText(group?.name || '');
         const namedGroupMatch = groupMatch && Boolean(normalizedGroup && normalized.includes(` posted to ${normalizedGroup}`));
-        add({ candidate: text, context: 'Group post heading', identityMatch, groupNameMatch: namedGroupMatch }, identityMatch && namedGroupMatch,
-          !identityMatch ? 'Post attribution did not match the inspected member' : 'Displayed group name did not match the current group',
-          { type: 'AUTHORED_GROUP_POST', confidence: 'explicit', description: `Facebook displayed “${text}”`, source: 'group-scoped member profile' });
+        const binding = liveBinding(text, 'POST');
+        const accepted = identityMatch && namedGroupMatch && binding.accepted;
+        add({ candidate: text, context: 'Group post heading', identityMatch, groupNameMatch: namedGroupMatch, originElementPresent: Boolean(binding.candidate?.node), ...(binding.failureCode ? { failureCode: binding.failureCode } : {}) }, accepted,
+          !identityMatch ? 'Post attribution did not match the inspected member' : !namedGroupMatch ? 'Displayed group name did not match the current group' : binding.failureCode || 'Live authorship card binding failed',
+          liveRecord({ type: 'AUTHORED_GROUP_POST', confidence: 'explicit', description: `Facebook displayed “${text}”`, source: 'group-scoped member profile' }, 'POST', binding));
       }
-      if (/\bactions for this post by\b/i.test(text)) {
+      if (!cardBound && /\bactions for this post by\b/i.test(text)) {
         const attributed = normalizeIdentityText(text.replace(/^.*?actions for this post by\s*/i, ''));
         const identityMatch = attributed === normalizedMember || attributed.startsWith(`${normalizedMember} `);
-        add({ candidate: text, context: 'Group Posts control', identityMatch }, identityMatch && groupMatch,
-          !identityMatch ? 'Post action attribution did not match the inspected member' : 'Route did not match the current group',
-          { type: 'AUTHORED_GROUP_POST', confidence: 'explicit', description: `Facebook displayed “${text}”`, source: 'Group Posts activity surface' });
+        const binding = liveBinding(text, 'POST');
+        const accepted = identityMatch && groupMatch && binding.accepted;
+        add({ candidate: text, context: 'Group Posts control', identityMatch, originElementPresent: Boolean(binding.candidate?.node), ...(binding.failureCode ? { failureCode: binding.failureCode } : {}) }, accepted,
+          !identityMatch ? 'Post action attribution did not match the inspected member' : !groupMatch ? 'Route did not match the current group' : binding.failureCode || 'Live authorship card binding failed',
+          liveRecord({ type: 'AUTHORED_GROUP_POST', confidence: 'explicit', description: `Facebook displayed “${text}”`, source: 'Group Posts activity surface' }, 'POST', binding));
       }
       const receivedOnComment = normalized.match(/^(.+?) received \d+ (?:comment|comments|reaction|reactions) on (?:her|his|their) comment\b/);
-      if (receivedOnComment) {
+      if (!cardBound && receivedOnComment) {
         const subject = receivedOnComment[1];
         const identityMatch = subject === normalizedMember || (firstName.length >= 2 && subject === firstName);
-        add({ candidate: text, context: 'Member activity wording', identityMatch }, identityMatch && groupMatch,
-          !identityMatch ? 'Comment-owner wording did not match the inspected member' : 'Route did not match the current group',
-          { type: 'AUTHORED_GROUP_COMMENT', confidence: 'explicit', description: `Facebook displayed “${text}”`, source: surface.label || 'group-scoped member activity surface' });
+        const binding = liveBinding(text, 'COMMENT');
+        const accepted = identityMatch && groupMatch && binding.accepted;
+        add({ candidate: text, context: 'Member activity wording', identityMatch, originElementPresent: Boolean(binding.candidate?.node), ...(binding.failureCode ? { failureCode: binding.failureCode } : {}) }, accepted,
+          !identityMatch ? 'Comment-owner wording did not match the inspected member' : !groupMatch ? 'Route did not match the current group' : binding.failureCode || 'Live authorship card binding failed',
+          liveRecord({ type: 'AUTHORED_GROUP_COMMENT', confidence: 'explicit', description: `Facebook displayed “${text}”`, source: surface.label || 'group-scoped member activity surface' }, 'COMMENT', binding));
       }
       if (/\blike\s*:\s*\d+\s+(?:people|persons?)\b/i.test(text)) add({ candidate: text, context: 'Generic content engagement', identityMatch: false }, false, 'This represents engagement received by displayed content, not an action authored by the inspected member');
     }
@@ -817,13 +1114,19 @@
       const text = cleanText(control.ariaLabel || control.label);
       if (!/\bcomments?\b/i.test(text) || !/\bby\b|(?:'s|’s)\s+comment/i.test(text)) continue;
       const normalized = normalizeIdentityText(text);
+      if (cardMarkerKeys.has(normalized)) continue;
       const identityMatch = normalized.includes(`by ${normalizedMember}`) || normalized.includes(`${normalizedMember}'s comment`);
+      if (surface.liveDomAvailable === true) {
+        add({ candidate: text, context: 'Comment link/control', provenance: 'LIVE_TEXT_FALLBACK', identityMatch, failureCode: 'LIVE_TEXT_ONLY_AUTHORSHIP_REJECTED' }, false,
+          'LIVE_TEXT_ONLY_AUTHORSHIP_REJECTED');
+        continue;
+      }
       add({ candidate: text, context: 'Comment link/control', identityMatch }, identityMatch && groupMatch,
         !identityMatch ? 'Comment link did not explicitly attribute the comment to the inspected member' : 'Route did not match the current group',
         { type: 'AUTHORED_GROUP_COMMENT', confidence: 'explicit', description: `Facebook exposed comment control “${text}”`, source: 'group-scoped member activity surface' });
     }
     const candidateKeys = new Set();
-    return { evidence: dedupeEvidence(evidence), candidates: candidates.filter((item) => {
+    return { evidence: dedupeEvidence(evidence), diagnostics, candidates: candidates.filter((item) => {
       const key = `${item.candidate}|${item.context}|${item.accepted}|${item.reason || ''}|${item.evidenceType || ''}`;
       if (candidateKeys.has(key)) return false;
       candidateKeys.add(key);
@@ -897,6 +1200,9 @@
     semanticWindowCandidates,
     parseMemberSummarySections,
     bindActivitySummaryWindow,
+    captureActivityCards,
+    enrichAuthoredEvidenceTimestamp,
+    enrichAuthoredEvidenceTimestamps,
     waitForDomStability,
     visibleMenuItems
   };

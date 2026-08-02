@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Live Card Binding Fixtures</title></head>
+<body><h1>Live Card Binding Fixtures</h1><pre id="results">Running…</pre>
+<script>globalThis.MemberAudit = {};</script><script src="../facebook-rules.js"></script><script src="../classifier.js"></script><script src="live-card-binding-fixtures.js"></script>
+<script>
+  const result = MemberAuditLiveCardBindingFixtures.run();
+  const main = document.createElement('main');
+  main.innerHTML = '<article><span>Actions for this post by Example Member</span><a aria-label="July 12 at 8:14 PM">3w</a></article>';
+  document.body.append(main);
+  const cards = MemberAudit.facebookRules.captureActivityCards('2026-08-02T12:00:00.000Z');
+  const domCheck = { name: 'Real DOM capture binds article and timestamp candidates', passed: cards.length === 1 && cards[0].authorshipMarkers.length === 1 && cards[0].timestampCandidates.length >= 2 && cards[0].logicalActivityCardId };
+  result.results.push(domCheck); result.passed = result.passed && domCheck.passed;
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2); document.body.dataset.passed = String(result.passed);
+</script></body></html>
