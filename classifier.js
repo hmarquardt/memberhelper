@@ -277,14 +277,39 @@
     return match ? Number(match[1].replace(/,/g, '')) : null;
   }
 
+  const SCOPE_PARSER_VERSION = 2;
+  function trustedParserScope(record = {}) {
+    if (Number(record.scopeParserVersion) < SCOPE_PARSER_VERSION) return false;
+    if (record.scopeMigrationSource === 'CURRENT_LIVE_SURFACE') return true;
+    return record.scopeMigrationSource === 'LEGACY_STORED_SURFACE' && ['SECTION_CONTEXT_REPAIR', 'STRUCTURED_SCOPE_REPAIR'].includes(record.scopeBindingMethod) && Number.isInteger(Number(record.sourceWindowDays));
+  }
+
+  function scopeRepairNeeded(record = {}) {
+    return ['MEMBER_ACTIVITY_SUMMARY', 'MEMBER_REACTION_ACTIVITY'].includes(record.type) && Number(record.scopeParserVersion || 0) < SCOPE_PARSER_VERSION;
+  }
+
   function evidenceSourceWindow(record, surfaces) {
     if (!['MEMBER_ACTIVITY_SUMMARY', 'MEMBER_REACTION_ACTIVITY'].includes(record.type)) return { selected: null, bindingMethod: 'UNRESOLVED', candidates: [], rejectionReasons: [] };
     const activityType = activityTypeForEvidence(record);
     const value = evidenceActivityValue(record);
+    const previousDays = Number(record.scope?.explicitWindowDays ?? record.sourceWindowDays ?? record.explicitWindowDays ?? record.windowDays);
+    const previousLabel = record.scope?.scopeLabel || record.sourceWindowLabel || null;
+    if (trustedParserScope(record)) {
+      return {
+        selected: Number.isInteger(previousDays) && previousDays > 0 ? {
+          days: previousDays, label: previousLabel || `Participation Last ${previousDays} days`, semanticType: 'PARTICIPATION',
+          bindingMethod: record.scopeBindingMethod || 'STRUCTURED_SCOPE', sourceText: record.sourceSectionText || record.sourceText || record.description || null,
+          sourceSurface: record.sourceWindowSource || record.sourceSurface || record.source || null,
+          identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null
+        } : null,
+        trustedCurrent: true, candidates: record.scopeWindowCandidates || [], rejectionReasons: []
+      };
+    }
     const normalizedSource = String(record.source || '').replace(/\s+/g, ' ').trim().toLowerCase();
     const bindings = [];
     const candidateWindows = [];
     const rejectionReasons = [];
+    const parsedSections = [];
     for (const surface of surfaces) {
       if (surface.identityMatch === false || surface.groupMatch === false) continue;
       for (const context of surface.sectionContexts || []) {
@@ -292,69 +317,111 @@
         const sourceMatches = normalizedSource && String(context.label || '').trim().toLowerCase() === normalizedSource;
         const valueMatches = Number.isFinite(value) && new RegExp(`\\b${value}\\s+${activityType.toLowerCase()}s?\\b`, 'i').test(contextText);
         if (!sourceMatches && !valueMatches) continue;
-        const binding = root.facebookRules?.bindActivitySummaryWindow?.(context, activityType, value);
+        const binding = root.facebookRules?.bindActivitySummaryWindow?.(context, activityType, value, { trustStructuredScope: false });
         if (!binding) continue;
         candidateWindows.push(...(binding.candidates || []));
+        parsedSections.push(...(binding.parsedSections?.sections || []));
         for (const candidate of binding.candidates || []) if (candidate.rejectionReason) rejectionReasons.push(candidate.rejectionReason);
         if (binding.rejectionReason) rejectionReasons.push(binding.rejectionReason);
         if (binding.selected) bindings.push({
-          ...binding.selected, bindingMethod: binding.bindingMethod,
+          ...binding.selected, bindingMethod: 'SECTION_CONTEXT_REPAIR', originalBindingMethod: binding.bindingMethod,
           sourceText: `${context.label || ''} ${context.text || ''}`.trim().slice(0, 600),
           sourceSurface: context.label || surface.label || record.source || null,
+          scopeObservedAt: surface.observedAt || null,
           identityMatch: surface.identityMatch ?? null, groupMatch: surface.groupMatch ?? null
         });
       }
     }
     const uniqueBindings = [...new Map(bindings.map((binding) => [`${binding.days}|${binding.label}`, binding])).values()];
-    if (uniqueBindings.length === 1) return { selected: uniqueBindings[0], candidates: candidateWindows, rejectionReasons };
+    if (uniqueBindings.length === 1) {
+      const selected = uniqueBindings[0];
+      const rejected = candidateWindows.find((candidate) => candidate.days === previousDays && candidate.semanticType !== 'PARTICIPATION');
+      return {
+        selected, candidates: candidateWindows, rejectionReasons, parsedSections,
+        repair: {
+          previousSourceWindowDays: Number.isInteger(previousDays) ? previousDays : null,
+          previousSourceWindowLabel: previousLabel,
+          repairedSourceWindowDays: selected.days,
+          conflictDetected: Number.isInteger(previousDays) && previousDays !== selected.days,
+          rejectedWindow: rejected ? { days: rejected.days, semanticType: rejected.semanticType, reason: rejected.rejectionReason } : null,
+          selectedWindow: { days: selected.days, semanticType: 'PARTICIPATION', label: selected.label }
+        }
+      };
+    }
     if (uniqueBindings.length > 1) rejectionReasons.push('Multiple section-local Participation windows matched this evidence; no duration was selected.');
 
-    for (const valueText of [record.sourceSectionText, record.sourceText]) {
+    for (const valueText of [record.sourceSectionText, record.sourceText, record.description]) {
       if (!valueText) continue;
-      const binding = root.facebookRules?.bindActivitySummaryWindow?.({ label: record.source || '', text: valueText }, activityType, value);
+      const binding = root.facebookRules?.bindActivitySummaryWindow?.({ label: record.source || '', text: valueText }, activityType, value, { trustStructuredScope: false });
       if (!binding) continue;
       candidateWindows.push(...(binding.candidates || []));
+      parsedSections.push(...(binding.parsedSections?.sections || []));
       for (const candidate of binding.candidates || []) if (candidate.rejectionReason) rejectionReasons.push(candidate.rejectionReason);
-      if (binding.selected) return {
-        selected: { ...binding.selected, bindingMethod: binding.bindingMethod, sourceText: valueText, sourceSurface: record.sourceSurface || record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null },
-        candidates: candidateWindows, rejectionReasons
-      };
+      if (binding.selected) {
+        const selected = { ...binding.selected, bindingMethod: 'SECTION_CONTEXT_REPAIR', originalBindingMethod: binding.bindingMethod, sourceText: valueText, sourceSurface: record.sourceSurface || record.source || null, scopeObservedAt: record.scopeObservedAt || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null };
+        const rejected = candidateWindows.find((candidate) => candidate.days === previousDays && candidate.semanticType !== 'PARTICIPATION');
+        return {
+          selected, candidates: candidateWindows, rejectionReasons, parsedSections,
+          repair: {
+            previousSourceWindowDays: Number.isInteger(previousDays) ? previousDays : null,
+            previousSourceWindowLabel: previousLabel,
+            repairedSourceWindowDays: selected.days,
+            conflictDetected: Number.isInteger(previousDays) && previousDays !== selected.days,
+            rejectedWindow: rejected ? { days: rejected.days, semanticType: rejected.semanticType, reason: rejected.rejectionReason } : null,
+            selectedWindow: { days: selected.days, semanticType: 'PARTICIPATION', label: selected.label }
+          }
+        };
+      }
       if (binding.rejectionReason) rejectionReasons.push(binding.rejectionReason);
     }
-
-    const structuredDays = Number(record.scope?.explicitWindowDays ?? record.sourceWindowDays ?? record.explicitWindowDays ?? record.windowDays);
-    const structuredLabel = record.scope?.scopeLabel || record.sourceWindowLabel || '';
-    const structuredSemantic = record.sourceWindowSemanticType || record.scope?.semanticType || (/\bparticipation\b/i.test(structuredLabel) ? 'PARTICIPATION' : null);
-    if (Number.isInteger(structuredDays) && structuredDays > 0 && structuredSemantic === 'PARTICIPATION') {
+    const explicitStructuredParticipation = Number.isInteger(previousDays) && previousDays > 0 &&
+      new RegExp(`\\bparticipation(?:\\s*[·:–—-]\\s*|\\s+)?last\\s+${previousDays}\\s+days?\\b`, 'i').test(previousLabel || '') &&
+      (record.sourceWindowSemanticType === 'PARTICIPATION' || record.scope?.semanticType === 'PARTICIPATION');
+    if (explicitStructuredParticipation && !candidateWindows.length && !parsedSections.length) {
+      const selected = {
+        days: previousDays, label: previousLabel, semanticType: 'PARTICIPATION', bindingMethod: 'STRUCTURED_SCOPE_REPAIR',
+        sourceText: record.sourceSectionText || record.sourceText || record.description || null,
+        sourceSurface: record.sourceWindowSource || record.sourceSurface || record.source || null,
+        scopeObservedAt: record.scopeObservedAt || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null
+      };
       return {
-        selected: {
-          days: structuredDays, label: structuredLabel || `Participation Last ${structuredDays} days`, semanticType: 'PARTICIPATION',
-          bindingMethod: record.scopeBindingMethod || 'STRUCTURED_SCOPE', sourceText: record.sourceSectionText || record.sourceText || record.description || null,
-          sourceSurface: record.sourceWindowSource || record.sourceSurface || record.source || null,
-          identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null
-        }, candidates: candidateWindows, rejectionReasons
+        selected, candidates: [], rejectionReasons, parsedSections,
+        repair: {
+          previousSourceWindowDays: previousDays, previousSourceWindowLabel: previousLabel,
+          repairedSourceWindowDays: previousDays, conflictDetected: false, rejectedWindow: null,
+          selectedWindow: { days: previousDays, semanticType: 'PARTICIPATION', label: previousLabel }
+        }
       };
     }
-    const direct = explicitSourceWindow(record.description);
-    if (direct) return {
-      selected: { ...direct, bindingMethod: 'LOCAL_TEXT_BLOCK', sourceText: direct.text, sourceSurface: record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null },
-      candidates: candidateWindows, rejectionReasons
+    if (Number.isInteger(previousDays) && previousDays > 0) rejectionReasons.push(`Rejected stored ${previousDays}-day duration because legacy structured scope could not be validated against the Participation subsection containing the activity count.`);
+    const rejected = candidateWindows.find((candidate) => candidate.days === previousDays && candidate.semanticType !== 'PARTICIPATION');
+    return {
+      selected: null, bindingMethod: 'UNRESOLVED', candidates: candidateWindows, rejectionReasons, parsedSections,
+      repair: {
+        previousSourceWindowDays: Number.isInteger(previousDays) ? previousDays : null, previousSourceWindowLabel: previousLabel,
+        repairedSourceWindowDays: null, conflictDetected: Boolean(rejected),
+        rejectedWindow: rejected ? { days: rejected.days, semanticType: rejected.semanticType, reason: rejected.rejectionReason } : null,
+        selectedWindow: null
+      }
     };
-    if (Number.isInteger(structuredDays) && structuredDays > 0) rejectionReasons.push(`Rejected stored ${structuredDays}-day duration because it was not semantically identified as Participation.`);
-    return { selected: null, bindingMethod: 'UNRESOLVED', candidates: candidateWindows, rejectionReasons };
   }
 
   function normalizePositiveEvidenceScopes(positiveEvidence = [], surfaces = []) {
     return positiveEvidence.map((record) => {
       if (!['MEMBER_ACTIVITY_SUMMARY', 'MEMBER_REACTION_ACTIVITY'].includes(record.type)) return record;
       const resolution = evidenceSourceWindow(record, surfaces);
+      if (resolution.trustedCurrent) return record;
       const window = resolution.selected;
       if (!window) {
         const scope = { ...(record.scope || {}) };
         delete scope.explicitWindowDays;
         delete scope.scopeLabel;
         delete scope.semanticType;
-        const normalized = { ...record, scope, scopeBindingMethod: 'UNRESOLVED', scopeWindowCandidates: resolution.candidates, scopeBindingRejectionReasons: [...new Set(resolution.rejectionReasons)] };
+        const normalized = {
+          ...record, scope, scopeBindingMethod: 'UNRESOLVED', scopeWindowCandidates: resolution.candidates,
+          scopeBindingRejectionReasons: [...new Set(resolution.rejectionReasons)], scopeParserVersion: SCOPE_PARSER_VERSION,
+          scopeMigrationSource: 'LEGACY_STORED_SURFACE', scopeRepair: { ...(resolution.repair || {}), repairedAt: new Date().toISOString() }
+        };
         delete normalized.explicitWindowDays;
         delete normalized.windowDays;
         delete normalized.sourceWindowDays;
@@ -371,10 +438,14 @@
         sourceWindowDays: window.days, sourceWindowLabel: window.label,
         sourceWindowSemanticType: 'PARTICIPATION', sourceWindowSource: window.sourceSurface || record.sourceSurface || record.source || null,
         scopeBindingMethod: window.bindingMethod,
+        scopeObservedAt: window.scopeObservedAt || record.scopeObservedAt || null,
+        scopeParserVersion: SCOPE_PARSER_VERSION,
+        scopeMigrationSource: 'LEGACY_STORED_SURFACE',
+        scopeRepair: { ...(resolution.repair || {}), repairedAt: new Date().toISOString() },
         scopeWindowCandidates: resolution.candidates,
         scopeBindingRejectionReasons: [...new Set(resolution.rejectionReasons)],
-        sourceSectionText: record.sourceSectionText || window.sourceText,
-        sourceSurface: record.sourceSurface || window.sourceSurface,
+        sourceSectionText: window.sourceText || record.sourceSectionText,
+        sourceSurface: window.sourceSurface || record.sourceSurface,
         identityMatch: record.identityMatch ?? window.identityMatch ?? null, groupMatch: record.groupMatch ?? window.groupMatch ?? null,
         scopeMigrationRule: `semantic_${String(window.bindingMethod || 'unresolved').toLowerCase()}`
       };
@@ -404,6 +475,10 @@
         sourceWindowSemanticType: record.sourceWindowSemanticType || record.scope?.semanticType || (structuredAuthoredWindow ? 'PARTICIPATION' : null),
         sourceWindowSource: record.sourceWindowSource || record.sourceSurface || record.source || null,
         scopeBindingMethod: record.scopeBindingMethod || null,
+        scopeObservedAt: record.scopeObservedAt || null,
+        scopeParserVersion: record.scopeParserVersion || null,
+        scopeMigrationSource: record.scopeMigrationSource || null,
+        scopeRepair: record.scopeRepair || null,
         scopeWindowCandidates: record.scopeWindowCandidates || [],
         scopeBindingRejectionReasons: record.scopeBindingRejectionReasons || [],
         sourceSectionText: record.sourceSectionText || null, sourceSurface: record.sourceSurface || record.source || null,
@@ -559,6 +634,8 @@
         recencyEvidenceBasis: item.recencyEvidenceBasis, sourceWindowDays: item.sourceWindowDays ?? null,
         sourceWindowLabel: item.sourceWindowLabel || null, sourceWindowSemanticType: item.sourceWindowSemanticType || null,
         sourceWindowSource: item.sourceWindowSource || null, scopeBindingMethod: item.scopeBindingMethod || null,
+        scopeObservedAt: item.scopeObservedAt || null, scopeParserVersion: item.scopeParserVersion || null,
+        scopeMigrationSource: item.scopeMigrationSource || null, scopeRepair: item.scopeRepair || null,
         scopeWindowCandidates: item.scopeWindowCandidates || [], scopeBindingRejectionReasons: item.scopeBindingRejectionReasons || [], activityType: item.activityType,
         value: item.activityValue ?? null, sourceSurface: item.sourceSurface || item.source || null,
         originalEvidenceType: item.originalEvidenceType || item.evidenceType || null,
@@ -586,7 +663,12 @@
         : `Trustworthy member-specific participation was found within the configured ${policyDays}-day window`
         : materialError ? 'Inspection failed materially'
           : `The inspection could not reliably determine whether meaningful participation occurred within the configured ${policyDays}-day window.`;
-    return { schemaVersion: 4, positiveEvidenceFound: positiveEvidence.length > 0, normalizedPositiveEvidence: positiveEvidence, recentPositiveEvidenceFound: recency.recentActivityFound, coverage, coverageScore: score, confidenceScore: score, inactivityScore: score, scoreComponents: components, confidence, reasonCodes, minimumCoverage, minimumCoverageMet, classification, reason, evidence, recencyAssessment };
+    return {
+      schemaVersion: 4, positiveEvidenceFound: positiveEvidence.length > 0, normalizedPositiveEvidence: positiveEvidence,
+      scopeRepairs: positiveEvidence.map((item) => item.scopeRepair ? { evidenceType: item.type, activityType: item.activityType || null, value: item.value ?? null, ...item.scopeRepair } : null).filter(Boolean),
+      recentPositiveEvidenceFound: recency.recentActivityFound, coverage, coverageScore: score, confidenceScore: score, inactivityScore: score,
+      scoreComponents: components, confidence, reasonCodes, minimumCoverage, minimumCoverageMet, classification, reason, evidence, recencyAssessment
+    };
   }
 
   function manualDecisionConflict(classification, manualDecision) {
@@ -720,5 +802,5 @@
     return totals;
   }
 
-  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, reassessmentTotals, computeGroupTotals, memberEligibilityState, memberActivityClassification, normalizePositiveEvidenceScopes, isPositiveActivityEvidence, isPrimaryPositiveActivityEvidence, membershipAgeMonths, shiftCalendarMonths, shiftCalendarDays, calendarDayDistance, parsedActivityDate };
+  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, reassessmentTotals, computeGroupTotals, memberEligibilityState, memberActivityClassification, normalizePositiveEvidenceScopes, scopeRepairNeeded, isPositiveActivityEvidence, isPrimaryPositiveActivityEvidence, membershipAgeMonths, shiftCalendarMonths, shiftCalendarDays, calendarDayDistance, parsedActivityDate };
 })();

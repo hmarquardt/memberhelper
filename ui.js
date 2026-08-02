@@ -180,7 +180,7 @@
       lastAuditResetAt: settings.lastAuditResetAt || null,
       currentInspectionNetworkObservations: activityReconState.currentInspection?.startedAt ? root.diagnostics.getNetworkEventsSince(activityReconState.currentInspection.startedAt) : [],
       recentActivityReconInspections: storedDiagnostics.filter((item) => item.severity === 'activity_recon').slice(-10).map((item) => item.inspection),
-      recentUnknownReassessments: storedDiagnostics.filter((item) => item.severity === 'unknown_reassessment').slice(-10),
+      recentStoredScopeReassessments: storedDiagnostics.filter((item) => ['unknown_reassessment', 'stored_scope_reassessment'].includes(item.severity)).slice(-10),
       joinParsingSummary,
       memberJoinParsing: relevantMembers.map((item) => ({
         displayName: item.displayName,
@@ -535,7 +535,7 @@
     const skipButton = button('Skip Current', () => root.activityRecon.skipCurrent(), 'fbga-subtle');
     const reassessButton = button('Reassess Stored Results', async () => {
       const result = await root.activityRecon.reassessExistingUnknowns();
-      setStatus(`Reassessed ${result.examined}: ${result.active} active, ${result.inactiveCandidates} candidates; ${result.queuedForFacebookRevisit} queued for deeper inspection.`);
+      setStatus(`Reassessed ${result.examined}: ${result.active} active, ${result.inactiveCandidates} candidates; repaired ${result.repairedLegacyScopes || 0} legacy scope record(s); ${result.queuedForFacebookRevisit} queued for deeper inspection.`);
     }, 'fbga-subtle');
     reconActions.append(inspectButton, queueButton, reconPauseButton, resumeButton, openButton, skipButton, reassessButton, button('Diagnostics', showDiagnostics, 'fbga-subtle'));
     reconSection.append(

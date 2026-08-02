@@ -192,23 +192,80 @@
     return candidates;
   }
 
-  function bindActivitySummaryWindow(context = {}, activityType, value) {
+  function parseMemberSummarySections(context = {}) {
     const text = cleanText(context.text || '');
     const label = cleanText(context.label || '');
-    const candidates = semanticWindowCandidates(`${label} ${text}`);
+    const combined = cleanText(`${label} ${text}`);
+    const markerPattern = /\b(participation(?:\s*[·:–—-]\s*|\s+)?last\s+\d+\s+days?|moderation actions?|restrictions?)\b/gi;
+    const markers = [...combined.matchAll(markerPattern)].map((match) => ({
+      index: match.index, label: cleanText(match[0]),
+      semanticType: /^participation/i.test(match[0]) ? 'PARTICIPATION' : /^moderation/i.test(match[0]) ? 'MODERATION' : 'RESTRICTION'
+    }));
+    const sections = markers.map((marker, index) => {
+      const endIndex = markers[index + 1]?.index ?? combined.length;
+      const sectionText = combined.slice(marker.index, endIndex).trim();
+      const windowMatch = sectionText.match(/\blast\s+(\d+)\s+days?\b/i);
+      const counts = {};
+      for (const count of sectionText.matchAll(/\b(\d[\d,.]*)\s+(posts?|comments?|reactions?|likes?)\b/gi)) {
+        const type = /post/i.test(count[2]) ? 'POST' : /comment/i.test(count[2]) ? 'COMMENT' : 'REACTION';
+        counts[type] = parseCount(count[1]);
+      }
+      return {
+        ...marker, endIndex, text: sectionText,
+        windowDays: windowMatch ? Number(windowMatch[1]) : null,
+        windowLabel: windowMatch && marker.semanticType === 'PARTICIPATION'
+          ? cleanText(sectionText.slice(0, windowMatch.index + windowMatch[0].length)) : windowMatch?.[0] || null,
+        counts
+      };
+    });
+    return {
+      text: combined, sections,
+      participation: sections.filter((section) => section.semanticType === 'PARTICIPATION'),
+      moderation: sections.filter((section) => section.semanticType === 'MODERATION'),
+      restrictions: sections.filter((section) => section.semanticType === 'RESTRICTION')
+    };
+  }
+
+  function bindActivitySummaryWindow(context = {}, activityType, value, options = {}) {
+    const text = cleanText(context.text || '');
+    const label = cleanText(context.label || '');
+    const combined = `${label} ${text}`;
+    const candidates = semanticWindowCandidates(combined);
     const normalizedType = /comment/i.test(activityType) ? 'comments?' : /reaction|like/i.test(activityType) ? '(?:reactions?|likes?)' : 'posts?';
+    const normalizedActivityType = /comment/i.test(activityType) ? 'COMMENT' : /reaction|like/i.test(activityType) ? 'REACTION' : 'POST';
     const valuePattern = Number.isFinite(Number(value)) ? String(Number(value)) : '\\d[\\d,.]*';
     const countPattern = new RegExp(`\\b${valuePattern}\\s+${normalizedType}\\b`, 'gi');
     const countIndices = [...text.matchAll(countPattern)].map((match) => match.index + label.length + 1);
     const considered = candidates.map((candidate) => ({ ...candidate }));
+    const parsedSections = parseMemberSummarySections(context);
+    const sectionMatches = parsedSections.participation.filter((section) =>
+      Number.isInteger(section.windowDays) && section.counts[normalizedActivityType] === Number(value)
+    );
+    if (sectionMatches.length === 1) {
+      const section = sectionMatches[0];
+      return {
+        selected: {
+          days: section.windowDays, label: section.windowLabel || `Participation Last ${section.windowDays} days`,
+          semanticType: 'PARTICIPATION', index: section.index, sectionText: section.text
+        },
+        bindingMethod: /\bparticipation\b/i.test(label) ? 'SECTION_CONTEXT' : 'LOCAL_TEXT_BLOCK',
+        candidates: considered, parsedSections
+      };
+    }
+    if (sectionMatches.length > 1) {
+      return {
+        selected: null, bindingMethod: 'UNRESOLVED', candidates: considered, parsedSections,
+        rejectionReason: 'Multiple Participation subsections contain the same positive activity count; section ownership is ambiguous.'
+      };
+    }
     const structuredDays = Number(context.scope?.explicitWindowDays ?? context.explicitWindowDays);
     const structuredSemantic = context.sourceWindowSemanticType || context.scope?.semanticType;
-    if (Number.isInteger(structuredDays) && structuredDays > 0 && structuredSemantic === 'PARTICIPATION' && countIndices.length) {
-      return { selected: { days: structuredDays, label: context.scope?.scopeLabel || `Participation Last ${structuredDays} days`, semanticType: 'PARTICIPATION' }, bindingMethod: 'STRUCTURED_SCOPE', candidates: considered };
+    if (options.trustStructuredScope !== false && Number.isInteger(structuredDays) && structuredDays > 0 && structuredSemantic === 'PARTICIPATION' && countIndices.length && !parsedSections.participation.length) {
+      return { selected: { days: structuredDays, label: context.scope?.scopeLabel || `Participation Last ${structuredDays} days`, semanticType: 'PARTICIPATION' }, bindingMethod: 'STRUCTURED_SCOPE', candidates: considered, parsedSections };
     }
     const labelParticipation = semanticWindowCandidates(label).filter((candidate) => candidate.semanticType === 'PARTICIPATION');
     if (labelParticipation.length === 1 && countIndices.length) {
-      return { selected: labelParticipation[0], bindingMethod: 'SECTION_CONTEXT', candidates: considered };
+      return { selected: labelParticipation[0], bindingMethod: 'SECTION_CONTEXT', candidates: considered, parsedSections };
     }
     const localSelections = [];
     for (const countIndex of countIndices) {
@@ -219,14 +276,14 @@
     }
     const uniqueLocal = [...new Map(localSelections.map((candidate) => [`${candidate.days}|${candidate.label}`, candidate])).values()];
     if (uniqueLocal.length === 1 && localSelections.length === countIndices.length) {
-      return { selected: uniqueLocal[0], bindingMethod: 'LOCAL_TEXT_BLOCK', candidates: considered };
+      return { selected: uniqueLocal[0], bindingMethod: 'LOCAL_TEXT_BLOCK', candidates: considered, parsedSections };
     }
     const participationCandidates = considered.filter((candidate) => candidate.semanticType === 'PARTICIPATION');
     if (!localSelections.length && countIndices.length && participationCandidates.length === 1 && considered.length === 1) {
-      return { selected: participationCandidates[0], bindingMethod: 'UNAMBIGUOUS_SURFACE_FALLBACK', candidates: considered };
+      return { selected: participationCandidates[0], bindingMethod: 'UNAMBIGUOUS_SURFACE_FALLBACK', candidates: considered, parsedSections };
     }
     return {
-      selected: null, bindingMethod: 'UNRESOLVED', candidates: considered,
+      selected: null, bindingMethod: 'UNRESOLVED', candidates: considered, parsedSections,
       rejectionReason: participationCandidates.length > 1
         ? 'Multiple Participation windows were present and the positive count could not be bound to one section.'
         : 'No section-local explicit Participation window could be bound to the positive count.'
@@ -712,6 +769,9 @@
             sourceWindowSemanticType: 'PARTICIPATION', sourceWindowSource: context.label,
             scopeBindingMethod: windowBinding.bindingMethod
           } : { scopeBindingMethod: 'UNRESOLVED' }),
+          scopeObservedAt: surface.observedAt || new Date().toISOString(),
+          scopeParserVersion: 2,
+          scopeMigrationSource: 'CURRENT_LIVE_SURFACE',
           scopeWindowCandidates: windowBinding.candidates,
           scopeBindingRejectionReason: windowBinding.rejectionReason || null,
           sourceSectionText: (() => {
@@ -835,6 +895,7 @@
     surfaceContentSignature,
     stableEvidenceKey,
     semanticWindowCandidates,
+    parseMemberSummarySections,
     bindActivitySummaryWindow,
     waitForDomStability,
     visibleMenuItems

@@ -582,13 +582,15 @@
     const classifications = new Map((await root.db.getAll('classifications')).map((item) => [item.memberKey || item.key, item]));
     const members = (await root.db.getAll('members')).filter((member) => {
       const stored = classifications.get(member.key);
+      const storedEvidence = storedPositiveEvidence(member, stored);
       const unknown = member.activityReconState === 'UNKNOWN_ACTIVITY' || member.activityReconState === 'NO_ACTIVITY_EVIDENCE_YET';
       const policyChanged = stored?.activityInspected && stored.inactivityRecencyDays !== settings.inactivityRecencyDays;
       const queuedByPriorReassessment = member.activityReconState === 'AWAITING_ACTIVITY_RECON' && member.activityRecon?.reassessmentUsedStoredEvidence === true;
-      const hasStoredReconMaterial = Boolean(member.activityRecon?.surfacesObserved?.length || storedPositiveEvidence(member, stored).length);
-      return member.groupKey === key && member.eligibleForActivityReview === true && (unknown || policyChanged || queuedByPriorReassessment) && hasStoredReconMaterial;
+      const scopeRepairRequired = storedEvidence.some(root.classifier.scopeRepairNeeded);
+      const hasStoredReconMaterial = Boolean(member.activityRecon?.surfacesObserved?.length || storedEvidence.length);
+      return member.groupKey === key && member.eligibleForActivityReview === true && (unknown || policyChanged || queuedByPriorReassessment || scopeRepairRequired) && hasStoredReconMaterial;
     });
-    const totals = { examined: 0, reassessedActive: 0, reassessedInactiveCandidates: 0, reassessedUnknown: 0, reassessedErrors: 0, queuedForFacebookRevisit: 0 };
+    const totals = { examined: 0, reassessedActive: 0, reassessedInactiveCandidates: 0, reassessedUnknown: 0, reassessedErrors: 0, queuedForFacebookRevisit: 0, repairedLegacyScopes: 0 };
     for (const member of members) {
       totals.examined += 1;
       const recon = member.activityRecon || {};
@@ -599,6 +601,7 @@
         activityControlInteractions: recon.activityControlInteractions || [], inactivityRecencyDays: settings.inactivityRecencyDays
       });
       const normalizedPositiveEvidence = assessment.normalizedPositiveEvidence || legacyPositiveEvidence;
+      totals.repairedLegacyScopes += assessment.scopeRepairs?.filter((repair) => repair.repairedSourceWindowDays !== null).length || 0;
       const revisitDecision = root.classifier.reassessmentNeedsFacebook(assessment);
       const needsRevisit = revisitDecision.needed;
       const reconState = assessment.classification === 'ACTIVE' ? 'ACTIVE_EVIDENCE_FOUND' : assessment.classification === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : assessment.classification === 'ERROR' ? 'INSPECTION_ERROR' : needsRevisit ? 'AWAITING_ACTIVITY_RECON' : 'UNKNOWN_ACTIVITY';
@@ -637,7 +640,7 @@
       const decision = await root.db.get('manualDecisions', member.key);
       const conflict = root.classifier.manualDecisionConflict(assessment.classification, decision);
       if (conflict) await root.db.put('manualDecisions', { ...decision, conflict: { ...conflict, detectedAt: assessedAt }, updatedAt: assessedAt });
-      await root.db.put('diagnostics', { at: assessedAt, severity: 'unknown_reassessment', memberKey: member.key, displayName: member.displayName, usedStoredEvidence: true, queuedForFacebookRevisit: needsRevisit, revisitDecision, assessment });
+      await root.db.put('diagnostics', { at: assessedAt, severity: 'stored_scope_reassessment', memberKey: member.key, displayName: member.displayName, usedStoredEvidence: true, queuedForFacebookRevisit: needsRevisit, revisitDecision, scopeRepairs: assessment.scopeRepairs || [], assessment });
     }
     const refreshed = await root.scanner.refreshCounts();
     Object.assign(totals, refreshed.totals);
@@ -646,7 +649,7 @@
       inactivityRecencyDays: settings.inactivityRecencyDays, totals
     });
     await eligibleQueue();
-    setStage(`Reassessed ${totals.examined} stored results under the ${settings.inactivityRecencyDays}-day policy. Current totals: ${totals.active} active, ${totals.inactiveCandidates} candidates, ${totals.unknown} unknown; ${totals.queuedForFacebookRevisit} newly queued for additional Facebook coverage.`);
+    setStage(`Reassessed ${totals.examined} stored results under the ${settings.inactivityRecencyDays}-day policy and repaired ${totals.repairedLegacyScopes} legacy scope record(s). Current totals: ${totals.active} active, ${totals.inactiveCandidates} candidates, ${totals.unknown} unknown; ${totals.queuedForFacebookRevisit} newly queued for additional Facebook coverage.`);
     return totals;
   }
 

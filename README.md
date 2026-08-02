@@ -117,7 +117,9 @@ The classifier is intentionally asymmetric. One trustworthy, same-member, same-g
 
 Recency uses two valid bases. First, a positive count inside an explicit numeric source window—such as `Participation Last 30 days: 1 Post / 7 Comments`—is recent under any policy of at least 30 days even when individual items have no timestamp. Second, item-level dates are compared with the inclusive cutoff. An explicit source window broader than the policy (for example Last 365 days under a 180-day policy) cannot resolve recency without a more precise item date. Vague labels such as “Recent” or “Activity” are not converted to a numeric scope.
 
-Source windows are bound to the semantic section that owns the activity count. A `Participation Last 30 days` section is a valid participation scope; a nearby `Moderation Actions … last 90 days` section is a separate moderation scope and can never supply recency for Posts, Comments, or Reactions. Binding prefers structured section context, then the containing Participation heading/local text block. A surface-wide fallback is allowed only when exactly one plausible Participation window exists. Competing or unassociated windows remain `UNRESOLVED`, and diagnostics retain candidate windows, semantic types, the selected binding method, and rejection reasons.
+Source windows are bound to the semantic subsection that owns the activity count. The Member Summary parser separates Restrictions, Moderation Actions, and Participation before associating Posts, Comments, or Reactions. A `Participation Last 30 days` subsection is valid participation scope; a nearby `Moderation Actions … last 90 days` subsection is not. A surface-wide fallback is allowed only when exactly one plausible Participation window exists. Multiple matching Participation subsections or unassociated counts remain `UNRESOLVED`.
+
+Every parser-v2 scope carries provenance: `scopeParserVersion`, `scopeMigrationSource`, `scopeObservedAt`, and `scopeBindingMethod`. Current live observations use `CURRENT_LIVE_SURFACE`. Locally reconstructed legacy evidence uses `LEGACY_STORED_SURFACE` and includes a sanitized `scopeRepair` record with the previous duration, repaired duration, conflict status, rejected semantic window, selected Participation window, and repair timestamp. This lets later versions distinguish current direct observations from generated legacy state.
 
 Explicit ISO/numeric/month-name dates, safely inferred month/day labels, `today`, `yesterday`, and relative day/week/month/year phrases are parsed without inventing missing timestamps. A month/day without a year uses the most recent non-future occurrence. Approximate dates near the policy boundary remain unresolved. Accepted activity with no item date and no explicit numeric enclosing scope is stored as `UNDATED_GROUP_ACTIVITY` and normally leaves the result `UNKNOWN`.
 
@@ -148,11 +150,11 @@ On every surface, the worker waits for DOM quiet, records headings, activity-rel
 
 **Reassess Stored Results** reuses stored surfaces, accepted/rejected evidence, dates, controls, and coverage. Current UNKNOWN records are always considered. Completed records whose stored `inactivityRecencyDays` differs from the current setting are also reconsidered, enabling (for example) a 240-day-old comment to change from candidate under 180 days to ACTIVE under 365 days without deleting evidence.
 
-For v1.4/v1.5/v1.6 records, v1.6.2 reconstructs explicit source scope conservatively by matching a stored `MEMBER_ACTIVITY_SUMMARY` or member-reaction summary back to the same trusted surface's bounded Participation section and matching activity count/type. It rejects moderation/admin-action durations even when they appear in the same broader Member Summary. Existing structured scope is retained only when its semantic provenance identifies Participation; otherwise a section-local binding must recover it or the evidence remains unresolved. It never infers a duration from vague “Recent Activity,” “Activity,” or “Group Posts” labels. Recovered scope and its provenance are persisted for later reassessments.
+For v1.4/v1.5/v1.6 records, v1.6.3 treats unversioned/parser-v1 structured scope as untrusted generated state. It first re-parses stored `sectionContexts` into semantic subsections, then requires the positive count/type to occur inside exactly one explicit Participation subsection. That derived subsection overrides conflicting legacy metadata—for example, legacy 90 days from Moderation Actions is replaced by Participation Last 30 days. A legacy structured duration is never used merely because it exists; moderation-only text and ambiguous multiple Participation sections remain unresolved. Parser-v2 `CURRENT_LIVE_SURFACE` evidence is already trusted and is not rewritten unnecessarily.
 
 If stored evidence contains recent participation—by item date or qualifying source window—reassessment returns `ACTIVE`, keeps `activityInspected: true`, and does not revisit Facebook. If it contains only stale/no activity and technical coverage is sufficient, it returns `INACTIVE_CANDIDATE` even when the legacy score is below 70. If the recency decision is insufficient—such as missing member surfaces, failed loads, pagination, a source window broader than policy, or truly undated/unscoped positive activity—the member returns to `AWAITING_ACTIVITY_RECON` for a targeted sequential revisit.
 
-Reassessment worklists never define global totals. Both the control UI and JSON export call the same aggregator over every persisted `members` record for the current `groupKey`, using each member's current eligibility and terminal activity state. Reassessing zero or a partial subset therefore cannot truncate discovery, eligibility, or completed-classification counts. The exported aggregation diagnostics include the group key, persisted-member count, timestamp, eligibility-state counts, and activity-state counts.
+Reassessment also includes completed ACTIVE records whose summary evidence lacks parser-v2 provenance. Their scopes are repaired locally from stored surfaces and recency is recomputed without Facebook navigation when those surfaces suffice. Valid recent evidence stays ACTIVE; unresolved material can change only under the normal conservative recency rules. Reassessment worklists never define global totals. Both the control UI and JSON export call the unchanged v1.6.2 aggregator over every persisted `members` record for the current `groupKey`, so scope repair cannot truncate discovery, eligibility, or completed-classification counts.
 
 ## Review dashboard
 
@@ -249,7 +251,7 @@ For each member, the stored `activityRecon` record and copied diagnostics report
 
 ### Inactivity-assessment field test
 
-1. Reload v1.6.2 at `chrome://extensions`, then reload the Facebook Members control page. Existing v1.4/v1.5/v1.6 audit data is intentionally preserved.
+1. Reload v1.6.3 at `chrome://extensions`, then reload the Facebook Members control page. Existing v1.4/v1.5/v1.6 audit data is intentionally preserved.
 2. Leave **Inactivity window** at 180 days and click **Reassess Stored Results**. Note how many records are decided from stored evidence and how many return to the awaiting queue for unresolved recency coverage.
 3. Open **Review Candidates**. Confirm **Inactive Candidates** is the default filter and inspect the policy window, last detected activity, stale activity, confidence, coverage, evidence, and reason codes. Confirm the wording does not claim lifetime inactivity.
 4. Use the **Unknown**, **Active**, and **Errors** filters to compare records. Mark one candidate **KEEP**, another **WOULD REMOVE — DRY RUN**, and verify they appear under the corresponding decision filters after reopening/refreshing the view.
@@ -257,7 +259,7 @@ For each member, the stored `activityRecon` record and copied diagnostics report
 6. Verify an undated authored activity item outside an explicit recent scope remains UNKNOWN. Also verify a failed required surface, uncertain identity/group, or unexhausted pagination prevents a reliable candidate decision.
 7. Export JSON and verify automatic classifications, structured `inactivityAssessment`, and `manualDecisions` remain separate.
 
-The browser-runnable regression page `tests/two-stage-assessment-tests.html` covers the original ten two-stage cases. `tests/activity-control-tests.html` covers the twelve v1.5.1 control cases. `tests/recency-policy-tests.html` covers the v1.6.0 inclusive boundary and date policy. `tests/scoped-recency-tests.html` covers v1.6.1 source-window precedence and stored-ACTIVE reassessment. `tests/totals-integrity-tests.html` covers v1.6.2 full-store aggregation, and `tests/semantic-window-tests.html` covers semantic Participation-vs-Moderation binding.
+The browser-runnable regression page `tests/two-stage-assessment-tests.html` covers the original ten two-stage cases. `tests/activity-control-tests.html` covers the twelve v1.5.1 control cases. `tests/recency-policy-tests.html` covers the v1.6.0 inclusive boundary and date policy. `tests/scoped-recency-tests.html` covers source-window precedence and stored-ACTIVE reassessment. `tests/totals-integrity-tests.html` covers v1.6.2 full-store aggregation, `tests/semantic-window-tests.html` covers Participation-vs-Moderation binding, and `tests/legacy-scope-repair-tests.html` covers v1.6.3 provenance-aware repair.
 
 ## Mock/test mode
 
@@ -403,10 +405,11 @@ The regression suites can be opened directly in Chrome:
 - `tests/scoped-recency-tests.html` — v1.6.1 explicit source-window and stored-ACTIVE reassessment cases.
 - `tests/totals-integrity-tests.html` — v1.6.2 complete-group totals under partial/empty reassessment and one-record reclassification.
 - `tests/semantic-window-tests.html` — v1.6.2 section-local source-window binding and moderation-window rejection.
+- `tests/legacy-scope-repair-tests.html` — v1.6.3 legacy conflict repair, trusted-current preservation, local ACTIVE recovery, and totals preservation.
 
 They can also run under Node by defining a Facebook-like `location`, loading `facebook-rules.js` and `classifier.js`, then requiring the applicable fixture and calling its exported `run()` method. The fixtures are synthetic and anonymized.
 
-For a basic safety audit, search executable source for credential APIs, destructive mutation names, and DOM clicks. At v1.6.2, the expected `.click()` results are the guarded read-only activity control in `activity-recon.js` and the local JSON download anchor in `ui.js`.
+For a basic safety audit, search executable source for credential APIs, destructive mutation names, and DOM clicks. At v1.6.3, the expected `.click()` results are the guarded read-only activity control in `activity-recon.js` and the local JSON download anchor in `ui.js`.
 
 ## Version history
 
@@ -422,6 +425,7 @@ This repository had no Git commits before the v1.5.1 initial commit. The earlier
 - **v1.6.0** — replaced the score-gated lifetime-oriented interpretation with a configurable recent-participation policy, structured recent/stale/undated evidence, inclusive day cutoff, stored-policy reassessment, and recency-oriented review filters/sorts.
 - **v1.6.1** — fixed stored ACTIVE reassessment by preserving/reconstructing explicit source-window semantics, added source-vs-item recency diagnostics, recovered erroneously queued v1.6.0 records, and recalculated post-reassessment totals from the full current group state.
 - **v1.6.2** — made persisted current-group member records the sole totals source for UI/export and fixed legacy source-window migration to bind Participation counts section-locally while rejecting nearby Moderation durations.
+- **v1.6.3** — added parser-versioned scope provenance, explicit Member Summary subsection parsing, conflict-aware local repair of previously mis-migrated scopes, and reassessment of suspect completed ACTIVE evidence without changing full-store totals.
 
 ## Known limitations
 

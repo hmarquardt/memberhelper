@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Facebook Group Member Audit — Dry Run",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "description": "Locally observes Facebook Group member pages and reviews possible inactivity. Dry run only; never changes Facebook state.",
   "minimum_chrome_version": "109",
   "permissions": [],

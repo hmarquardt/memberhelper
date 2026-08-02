@@ -60,7 +60,11 @@
       return ['Changing policy preserves source-window logic', assess('Participation Last 30 days 0 Posts 1 Comment', scoped30, 90).classification === 'ACTIVE' && assess('Participation Last 365 days 0 Posts 1 Comment', scoped365, 180).classification === 'UNKNOWN' && assess('Participation Last 365 days 0 Posts 1 Comment', scoped365, 365).classification === 'ACTIVE'];
     },
     () => {
-      const result = assess('Participation Last 30 days 0 Posts 0 Comments', [{ ...legacySummary('comments', 4), scope: { explicitWindowDays: 30, scopeLabel: 'Participation Last 30 days' } }]);
+      const result = assess('Participation Last 30 days 0 Posts 0 Comments', [{
+        ...legacySummary('comments', 4), scope: { explicitWindowDays: 30, scopeLabel: 'Participation Last 30 days', semanticType: 'PARTICIPATION' },
+        sourceWindowDays: 30, sourceWindowLabel: 'Participation Last 30 days', sourceWindowSemanticType: 'PARTICIPATION',
+        scopeParserVersion: 2, scopeMigrationSource: 'CURRENT_LIVE_SURFACE', scopeBindingMethod: 'STRUCTURED_SCOPE'
+      }]);
       return ['Recent positive evidence overrides negative zero signals', result.classification === 'ACTIVE' && result.reasonCodes.includes('RECENT_POSITIVE_EVIDENCE_OVERRIDES_NEGATIVE')];
     }
   ];

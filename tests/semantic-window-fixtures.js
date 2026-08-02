@@ -28,7 +28,7 @@
       const result = assess([{ label: 'Member summary', text }], [summaryEvidence('comments', 1, { sourceWindowDays: 90, sourceWindowLabel: 'last 90 days' })]);
       const item = result.recencyAssessment.recentActivityEvidence[0];
       const rejectedModeration = item?.scopeBindingRejectionReasons?.some((reason) => /Moderation Actions/.test(reason));
-      return ['Competing moderation 90d and participation 30d binds positive comment to Participation', result.classification === 'ACTIVE' && item?.sourceWindowDays === 30 && item.sourceWindowSemanticType === 'PARTICIPATION' && item.sourceWindowSource === 'Member summary' && item.scopeBindingMethod === 'LOCAL_TEXT_BLOCK' && rejectedModeration];
+      return ['Competing moderation 90d and participation 30d binds positive comment to Participation', result.classification === 'ACTIVE' && item?.sourceWindowDays === 30 && item.sourceWindowSemanticType === 'PARTICIPATION' && item.sourceWindowSource === 'Member summary' && item.scopeBindingMethod === 'SECTION_CONTEXT_REPAIR' && rejectedModeration];
     },
     () => {
       const result = assess([{ label: 'Member summary', text: 'Participation Last 30 days All Posts Comments 1 Post 0 Comments' }], [summaryEvidence('posts', 1)]);
@@ -45,7 +45,11 @@
       return ['Multiple unrelated windows remain unresolved', result.classification === 'UNKNOWN' && item?.recencyEvidenceBasis === 'UNRESOLVED' && item.scopeWindowDays === null];
     },
     () => {
-      const evidence = summaryEvidence('comments', 1, { scope: { explicitWindowDays: 30, scopeLabel: 'Participation Last 30 days', semanticType: 'PARTICIPATION' }, sourceWindowSemanticType: 'PARTICIPATION', scopeBindingMethod: 'STRUCTURED_SCOPE' });
+      const evidence = summaryEvidence('comments', 1, {
+        scope: { explicitWindowDays: 30, scopeLabel: 'Participation Last 30 days', semanticType: 'PARTICIPATION' },
+        sourceWindowDays: 30, sourceWindowLabel: 'Participation Last 30 days', sourceWindowSemanticType: 'PARTICIPATION',
+        scopeBindingMethod: 'STRUCTURED_SCOPE', scopeParserVersion: 2, scopeMigrationSource: 'CURRENT_LIVE_SURFACE'
+      });
       const result = assess([{ label: 'Member summary', text: 'Moderation Actions last 90 days 1 administrative action' }], [evidence]);
       const item = result.recencyAssessment.recentActivityEvidence[0];
       return ['Structured Participation scope beats broader moderation text', result.classification === 'ACTIVE' && item?.sourceWindowDays === 30 && item.sourceWindowSemanticType === 'PARTICIPATION'];
