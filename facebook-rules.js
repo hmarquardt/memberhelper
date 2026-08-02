@@ -165,6 +165,74 @@
     return Number.isFinite(parsed) ? parsed : null;
   }
 
+  function semanticWindowCandidates(value) {
+    const text = cleanText(value);
+    const lower = text.toLowerCase();
+    const candidates = [];
+    for (const match of text.matchAll(/\blast\s+(\d+)\s+days?\b/gi)) {
+      const days = Number(match[1]);
+      const index = match.index;
+      const participationIndex = lower.lastIndexOf('participation', index);
+      const moderationIndex = Math.max(
+        lower.lastIndexOf('moderation', index), lower.lastIndexOf('actions taken', index),
+        lower.lastIndexOf('restriction', index), lower.lastIndexOf('admin action', index)
+      );
+      const participationNearby = participationIndex >= 0 && index - participationIndex <= 90 && participationIndex > moderationIndex;
+      const moderationNearby = moderationIndex >= 0 && index - moderationIndex <= 160 && moderationIndex > participationIndex;
+      const semanticType = participationNearby ? 'PARTICIPATION' : moderationNearby ? 'MODERATION' : 'UNKNOWN';
+      const labelStart = semanticType === 'PARTICIPATION' ? participationIndex : semanticType === 'MODERATION' ? moderationIndex : index;
+      candidates.push({
+        days, label: text.slice(labelStart, index + match[0].length), semanticType,
+        index, endIndex: index + match[0].length,
+        rejectionReason: semanticType === 'MODERATION'
+          ? `Rejected ${days}-day window because it belongs to Moderation Actions, not Participation.`
+          : semanticType === 'UNKNOWN' ? `Rejected ${days}-day window because no explicit Participation section owns it.` : null
+      });
+    }
+    return candidates;
+  }
+
+  function bindActivitySummaryWindow(context = {}, activityType, value) {
+    const text = cleanText(context.text || '');
+    const label = cleanText(context.label || '');
+    const candidates = semanticWindowCandidates(`${label} ${text}`);
+    const normalizedType = /comment/i.test(activityType) ? 'comments?' : /reaction|like/i.test(activityType) ? '(?:reactions?|likes?)' : 'posts?';
+    const valuePattern = Number.isFinite(Number(value)) ? String(Number(value)) : '\\d[\\d,.]*';
+    const countPattern = new RegExp(`\\b${valuePattern}\\s+${normalizedType}\\b`, 'gi');
+    const countIndices = [...text.matchAll(countPattern)].map((match) => match.index + label.length + 1);
+    const considered = candidates.map((candidate) => ({ ...candidate }));
+    const structuredDays = Number(context.scope?.explicitWindowDays ?? context.explicitWindowDays);
+    const structuredSemantic = context.sourceWindowSemanticType || context.scope?.semanticType;
+    if (Number.isInteger(structuredDays) && structuredDays > 0 && structuredSemantic === 'PARTICIPATION' && countIndices.length) {
+      return { selected: { days: structuredDays, label: context.scope?.scopeLabel || `Participation Last ${structuredDays} days`, semanticType: 'PARTICIPATION' }, bindingMethod: 'STRUCTURED_SCOPE', candidates: considered };
+    }
+    const labelParticipation = semanticWindowCandidates(label).filter((candidate) => candidate.semanticType === 'PARTICIPATION');
+    if (labelParticipation.length === 1 && countIndices.length) {
+      return { selected: labelParticipation[0], bindingMethod: 'SECTION_CONTEXT', candidates: considered };
+    }
+    const localSelections = [];
+    for (const countIndex of countIndices) {
+      const preceding = considered.filter((candidate) => candidate.index <= countIndex).sort((a, b) => b.index - a.index);
+      if (!preceding.length) continue;
+      const nearest = preceding[0];
+      if (nearest.semanticType === 'PARTICIPATION') localSelections.push(nearest);
+    }
+    const uniqueLocal = [...new Map(localSelections.map((candidate) => [`${candidate.days}|${candidate.label}`, candidate])).values()];
+    if (uniqueLocal.length === 1 && localSelections.length === countIndices.length) {
+      return { selected: uniqueLocal[0], bindingMethod: 'LOCAL_TEXT_BLOCK', candidates: considered };
+    }
+    const participationCandidates = considered.filter((candidate) => candidate.semanticType === 'PARTICIPATION');
+    if (!localSelections.length && countIndices.length && participationCandidates.length === 1 && considered.length === 1) {
+      return { selected: participationCandidates[0], bindingMethod: 'UNAMBIGUOUS_SURFACE_FALLBACK', candidates: considered };
+    }
+    return {
+      selected: null, bindingMethod: 'UNRESOLVED', candidates: considered,
+      rejectionReason: participationCandidates.length > 1
+        ? 'Multiple Participation windows were present and the positive count could not be bound to one section.'
+        : 'No section-local explicit Participation window could be bound to the positive count.'
+    };
+  }
+
   function stableEvidenceKey(item) {
     const value = item?.value === undefined ? '' : JSON.stringify(item.value);
     return `${cleanText(item?.type).toLowerCase()}|${cleanText(item?.source).toLowerCase()}|${cleanText(item?.description).toLowerCase()}|${value}`;
@@ -625,11 +693,11 @@
     const canonical = Boolean(route && !route.subroute);
     for (const context of surface.sectionContexts || []) {
       if (!/member summary|recent activity|member activity|group activity/i.test(context.label || '')) continue;
-      const windowMatch = String(context.text || '').match(/(?:participation\s+)?last\s+(\d+)\s+days?/i);
-      const explicitWindowDays = windowMatch ? Number(windowMatch[1]) : null;
       for (const match of String(context.text || '').matchAll(countPattern)) {
         const value = parseCount(match[1]);
         const activityType = /post/i.test(match[2]) ? 'posts' : /comment/i.test(match[2]) ? 'comments' : 'reactions';
+        const windowBinding = bindActivitySummaryWindow(context, activityType, value);
+        const explicitWindowDays = windowBinding.selected?.days || null;
         const candidate = { candidate: match[0], context: context.label, identityMatch: true, activityType, value };
         const nearby = String(context.text || '').slice(Math.max(0, match.index - 80), match.index + match[0].length + 100);
         if (/received\s+\d+\s+(?:comments?|reactions?)\s+on\s+(?:her|his|their)\s+comment/i.test(nearby)) add(candidate, false, 'This count represents engagement received by a comment, not a reaction/comment action performed by the inspected member');
@@ -638,14 +706,22 @@
         else add(candidate, true, null, {
           type: activityType === 'reactions' ? 'MEMBER_REACTION_ACTIVITY' : 'MEMBER_ACTIVITY_SUMMARY', confidence: 'explicit', activityType, value,
           explicitWindowDays,
-          ...(explicitWindowDays ? { scope: { explicitWindowDays, scopeLabel: windowMatch[0] }, sourceWindowDays: explicitWindowDays, sourceWindowLabel: windowMatch[0] } : {}),
+          ...(explicitWindowDays ? {
+            scope: { explicitWindowDays, scopeLabel: windowBinding.selected.label, semanticType: 'PARTICIPATION' },
+            sourceWindowDays: explicitWindowDays, sourceWindowLabel: windowBinding.selected.label,
+            sourceWindowSemanticType: 'PARTICIPATION', sourceWindowSource: context.label,
+            scopeBindingMethod: windowBinding.bindingMethod
+          } : { scopeBindingMethod: 'UNRESOLVED' }),
+          scopeWindowCandidates: windowBinding.candidates,
+          scopeBindingRejectionReason: windowBinding.rejectionReason || null,
           sourceSectionText: (() => {
             const text = String(context.text || '');
-            const start = Math.max(0, Math.min(windowMatch?.index ?? match.index, match.index) - 80);
+            const selectedIndex = windowBinding.selected?.index;
+            const start = Math.max(0, Math.min(selectedIndex ?? match.index, match.index) - 80);
             return text.slice(start, Math.min(text.length, match.index + match[0].length + 160));
           })(),
           sourceSurface: surface.label || 'group-scoped member profile', identityMatch: true, groupMatch,
-          description: `${context.label} displayed ${match[0]}${explicitWindowDays ? ` within Facebook's ${windowMatch[0]} context` : ''}`, source: context.label
+          description: `${context.label} displayed ${match[0]}${explicitWindowDays ? ` within Facebook's ${windowBinding.selected.label} context` : ''}`, source: context.label
         });
       }
     }
@@ -758,6 +834,8 @@
     logicalSurfaceIdentity,
     surfaceContentSignature,
     stableEvidenceKey,
+    semanticWindowCandidates,
+    bindActivitySummaryWindow,
     waitForDomStability,
     visibleMenuItems
   };

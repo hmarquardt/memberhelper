@@ -640,11 +640,7 @@
       await root.db.put('diagnostics', { at: assessedAt, severity: 'unknown_reassessment', memberKey: member.key, displayName: member.displayName, usedStoredEvidence: true, queuedForFacebookRevisit: needsRevisit, revisitDecision, assessment });
     }
     const refreshed = await root.scanner.refreshCounts();
-    const refreshedMemberByKey = new Map(refreshed.members.map((member) => [member.key, member]));
-    const aggregate = root.classifier.reassessmentTotals(refreshed.classifications.map((record) => ({
-      ...record, activityReconState: refreshedMemberByKey.get(record.memberKey || record.key)?.activityReconState || null
-    })));
-    Object.assign(totals, aggregate);
+    Object.assign(totals, refreshed.totals);
     await root.db.put('diagnostics', {
       at: now(), severity: 'reassessment_summary', groupKey: key,
       inactivityRecencyDays: settings.inactivityRecencyDays, totals

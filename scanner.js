@@ -14,6 +14,7 @@
     joinDateUnknown: 0,
     exempt: 0,
     classifications: {},
+    totals: null,
     failures: 0,
     group: null,
     settings: null,
@@ -55,43 +56,22 @@
   function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
   async function refreshCounts() {
-    const members = (await root.db.getAll('members')).filter((item) => item.groupKey === state.group?.id || item.groupKey === state.group?.urlKey);
-    const byKey = new Map(members.map((item) => [item.key, item]));
-    const evaluationDay = root.classifier.shiftCalendarMonths(new Date(), 0);
-    const currentEligibilityMembers = members.filter((item) =>
-      item.eligibilityRuleVersion === 3 &&
-      item.minimumMembershipMonths === state.settings?.gracePeriodMonths &&
-      item.eligibilityEvaluationDate === evaluationDay
-    );
-    const classifications = (await root.db.getAll('classifications')).filter((item) => {
-      const member = byKey.get(item.memberKey || item.key);
-      return item.groupKey === (state.group?.id || state.group?.urlKey) && member &&
-        item.eligibilityRuleVersion === 3 &&
-        item.minimumMembershipMonths === state.settings?.gracePeriodMonths &&
-        item.joinDateEvaluated === (member.joinDate || null) &&
-        item.joinDateConfidenceEvaluated === (member.joinDateConfidence || null) &&
-        item.joinDateRawEvaluated === (member.joinDateRaw || null) &&
-        item.joinDatePrecisionEvaluated === (member.joinDatePrecision || null) &&
-        item.membershipAgeMonthsApprox === (member.membershipAgeMonthsApprox ?? null) &&
-        item.groupRoleEvaluated === (member.groupRole || null) &&
-        item.activityEvidenceFingerprint === JSON.stringify(member.activity || {}) &&
-        (!item.activityInspected || item.inactivityRecencyDays === state.settings?.inactivityRecencyDays) &&
-        item.eligibilityEvaluationDate === evaluationDay;
-    });
-    state.discovered = members.length;
-    state.eligible = currentEligibilityMembers.filter((item) => item.eligibleForActivityReview).length;
-    state.grace = currentEligibilityMembers.filter((item) => item.eligibilityClassification === 'GRACE_PERIOD').length;
-    state.joinDateUnknown = currentEligibilityMembers.filter((item) => item.eligibilityClassification === 'JOIN_DATE_UNKNOWN').length;
-    state.exempt = currentEligibilityMembers.filter((item) => item.eligibilityClassification === 'EXEMPT').length;
-    state.eligibleInspected = classifications.filter((item) => item.activityInspected).length;
+    const groupKey = state.group?.id || state.group?.urlKey;
+    const allMembers = await root.db.getAll('members');
+    const members = allMembers.filter((item) => item.groupKey === groupKey);
+    const totals = root.classifier.computeGroupTotals(allMembers, { groupKey });
+    const classifications = (await root.db.getAll('classifications')).filter((item) => item.groupKey === groupKey);
+    state.discovered = totals.discovered;
+    state.eligible = totals.olderThanMinimumMonths;
+    state.grace = totals.gracePeriod;
+    state.joinDateUnknown = totals.joinDateUnknown;
+    state.exempt = totals.exemptRoles;
+    state.eligibleInspected = totals.eligibleInspected;
     state.inspected = state.eligibleInspected;
-    state.classifications = classifications.reduce((totals, item) => {
-      if (['ACTIVE', 'INACTIVE_CANDIDATE', 'UNKNOWN'].includes(item.classification) && !item.activityInspected) return totals;
-      totals[item.classification] = (totals[item.classification] || 0) + 1;
-      return totals;
-    }, {});
+    state.classifications = Object.fromEntries(['ACTIVE', 'INACTIVE_CANDIDATE', 'UNKNOWN', 'ERROR', 'GRACE_PERIOD', 'JOIN_DATE_UNKNOWN', 'EXEMPT'].map((key) => [key, totals[key]]));
+    state.totals = totals;
     emit();
-    return { members, classifications };
+    return { members, classifications, totals };
   }
 
   async function persistMember(member) {
@@ -474,6 +454,7 @@
       running: false, pausedReason: 'Audit data cleared. Ready for a fresh discovery run.',
       discovered: 0, inspected: 0, eligible: 0, eligibleInspected: 0, grace: 0,
       joinDateUnknown: 0, exempt: 0, classifications: {}, failures: 0, runId: null,
+      totals: null,
       lastAuditResetAt: resetAt || new Date().toISOString()
     });
     emit();

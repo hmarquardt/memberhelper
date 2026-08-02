@@ -273,18 +273,7 @@
     const memberByKey = new Map(members.map((item) => [item.key, item]));
     const classifications = allClassifications.filter((item) => memberKeys.has(item.memberKey || item.key) && isCurrentClassification(item, memberByKey.get(item.memberKey || item.key), settings));
     const manualDecisions = allDecisions.filter((item) => memberKeys.has(item.memberKey));
-    const totals = classifications.reduce((acc, item) => {
-      acc[item.classification] = (acc[item.classification] || 0) + 1;
-      return acc;
-    }, {
-      discovered: members.length,
-      eligibilityEvaluated: classifications.length,
-      olderThanMinimumMonths: classifications.filter((item) => item.eligibleForActivityReview).length,
-      eligibleInspected: classifications.filter((item) => item.activityInspected).length,
-      gracePeriod: classifications.filter((item) => item.classification === 'GRACE_PERIOD').length,
-      joinDateUnknown: classifications.filter((item) => item.classification === 'JOIN_DATE_UNKNOWN').length,
-      exemptRoles: classifications.filter((item) => item.classification === 'EXEMPT').length
-    });
+    const totals = root.classifier.computeGroupTotals(allMembers, { groupKey });
     const payload = {
       extension: { name: chrome.runtime.getManifest().name, version: chrome.runtime.getManifest().version, safetyMode: 'DRY_RUN_ONLY' },
       group: state.group,

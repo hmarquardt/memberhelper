@@ -264,10 +264,10 @@
 
   function explicitSourceWindow(value) {
     const text = String(value || '').replace(/\s+/g, ' ').trim();
-    const match = text.match(/\b((?:participation\s+)?last\s+(\d+)\s+days?)\b/i);
-    if (!match) return null;
-    const days = Number(match[2]);
-    return Number.isInteger(days) && days > 0 ? { days, label: match[1], text } : null;
+    const candidates = root.facebookRules?.semanticWindowCandidates?.(text) || [];
+    const participation = candidates.filter((candidate) => candidate.semanticType === 'PARTICIPATION');
+    if (participation.length !== 1) return null;
+    return { ...participation[0], text };
   }
 
   function evidenceActivityValue(record = {}) {
@@ -278,59 +278,105 @@
   }
 
   function evidenceSourceWindow(record, surfaces) {
-    const structuredDays = Number(record.scope?.explicitWindowDays ?? record.sourceWindowDays ?? record.explicitWindowDays ?? record.windowDays);
-    if (Number.isInteger(structuredDays) && structuredDays > 0) {
-      return {
-        days: structuredDays,
-        label: record.scope?.scopeLabel || record.sourceWindowLabel || `Last ${structuredDays} days`,
-        sourceText: record.sourceSectionText || record.sourceText || record.description || null,
-        sourceSurface: record.sourceSurface || record.source || null,
-        identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null,
-        migrationRule: record.scope?.explicitWindowDays ? 'structured_scope' : 'legacy_evidence_window_field'
-      };
-    }
-    for (const value of [record.sourceSectionText, record.sourceText, record.description, record.source, record.context]) {
-      const direct = explicitSourceWindow(value);
-      if (direct) return { days: direct.days, label: direct.label, sourceText: direct.text, sourceSurface: record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null, migrationRule: 'explicit_window_in_evidence_text' };
-    }
-    if (!['MEMBER_ACTIVITY_SUMMARY', 'MEMBER_REACTION_ACTIVITY'].includes(record.type)) return null;
+    if (!['MEMBER_ACTIVITY_SUMMARY', 'MEMBER_REACTION_ACTIVITY'].includes(record.type)) return { selected: null, bindingMethod: 'UNRESOLVED', candidates: [], rejectionReasons: [] };
     const activityType = activityTypeForEvidence(record);
     const value = evidenceActivityValue(record);
     const normalizedSource = String(record.source || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const bindings = [];
+    const candidateWindows = [];
+    const rejectionReasons = [];
     for (const surface of surfaces) {
       if (surface.identityMatch === false || surface.groupMatch === false) continue;
       for (const context of surface.sectionContexts || []) {
-        const window = explicitSourceWindow(`${context.label || ''} ${context.text || ''}`);
-        if (!window) continue;
         const contextText = String(context.text || '');
         const sourceMatches = normalizedSource && String(context.label || '').trim().toLowerCase() === normalizedSource;
         const valueMatches = Number.isFinite(value) && new RegExp(`\\b${value}\\s+${activityType.toLowerCase()}s?\\b`, 'i').test(contextText);
         if (!sourceMatches && !valueMatches) continue;
-        return {
-          days: window.days, label: window.label, sourceText: window.text.slice(0, 600),
-          sourceSurface: surface.label || record.source || null,
-          identityMatch: surface.identityMatch ?? null, groupMatch: surface.groupMatch ?? null,
-          migrationRule: valueMatches ? 'stored_summary_window_and_value_match' : 'stored_summary_window_and_source_match'
-        };
+        const binding = root.facebookRules?.bindActivitySummaryWindow?.(context, activityType, value);
+        if (!binding) continue;
+        candidateWindows.push(...(binding.candidates || []));
+        for (const candidate of binding.candidates || []) if (candidate.rejectionReason) rejectionReasons.push(candidate.rejectionReason);
+        if (binding.rejectionReason) rejectionReasons.push(binding.rejectionReason);
+        if (binding.selected) bindings.push({
+          ...binding.selected, bindingMethod: binding.bindingMethod,
+          sourceText: `${context.label || ''} ${context.text || ''}`.trim().slice(0, 600),
+          sourceSurface: context.label || surface.label || record.source || null,
+          identityMatch: surface.identityMatch ?? null, groupMatch: surface.groupMatch ?? null
+        });
       }
     }
-    return null;
+    const uniqueBindings = [...new Map(bindings.map((binding) => [`${binding.days}|${binding.label}`, binding])).values()];
+    if (uniqueBindings.length === 1) return { selected: uniqueBindings[0], candidates: candidateWindows, rejectionReasons };
+    if (uniqueBindings.length > 1) rejectionReasons.push('Multiple section-local Participation windows matched this evidence; no duration was selected.');
+
+    for (const valueText of [record.sourceSectionText, record.sourceText]) {
+      if (!valueText) continue;
+      const binding = root.facebookRules?.bindActivitySummaryWindow?.({ label: record.source || '', text: valueText }, activityType, value);
+      if (!binding) continue;
+      candidateWindows.push(...(binding.candidates || []));
+      for (const candidate of binding.candidates || []) if (candidate.rejectionReason) rejectionReasons.push(candidate.rejectionReason);
+      if (binding.selected) return {
+        selected: { ...binding.selected, bindingMethod: binding.bindingMethod, sourceText: valueText, sourceSurface: record.sourceSurface || record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null },
+        candidates: candidateWindows, rejectionReasons
+      };
+      if (binding.rejectionReason) rejectionReasons.push(binding.rejectionReason);
+    }
+
+    const structuredDays = Number(record.scope?.explicitWindowDays ?? record.sourceWindowDays ?? record.explicitWindowDays ?? record.windowDays);
+    const structuredLabel = record.scope?.scopeLabel || record.sourceWindowLabel || '';
+    const structuredSemantic = record.sourceWindowSemanticType || record.scope?.semanticType || (/\bparticipation\b/i.test(structuredLabel) ? 'PARTICIPATION' : null);
+    if (Number.isInteger(structuredDays) && structuredDays > 0 && structuredSemantic === 'PARTICIPATION') {
+      return {
+        selected: {
+          days: structuredDays, label: structuredLabel || `Participation Last ${structuredDays} days`, semanticType: 'PARTICIPATION',
+          bindingMethod: record.scopeBindingMethod || 'STRUCTURED_SCOPE', sourceText: record.sourceSectionText || record.sourceText || record.description || null,
+          sourceSurface: record.sourceWindowSource || record.sourceSurface || record.source || null,
+          identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null
+        }, candidates: candidateWindows, rejectionReasons
+      };
+    }
+    const direct = explicitSourceWindow(record.description);
+    if (direct) return {
+      selected: { ...direct, bindingMethod: 'LOCAL_TEXT_BLOCK', sourceText: direct.text, sourceSurface: record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null },
+      candidates: candidateWindows, rejectionReasons
+    };
+    if (Number.isInteger(structuredDays) && structuredDays > 0) rejectionReasons.push(`Rejected stored ${structuredDays}-day duration because it was not semantically identified as Participation.`);
+    return { selected: null, bindingMethod: 'UNRESOLVED', candidates: candidateWindows, rejectionReasons };
   }
 
   function normalizePositiveEvidenceScopes(positiveEvidence = [], surfaces = []) {
     return positiveEvidence.map((record) => {
-      const window = evidenceSourceWindow(record, surfaces);
-      if (!window) return record;
+      if (!['MEMBER_ACTIVITY_SUMMARY', 'MEMBER_REACTION_ACTIVITY'].includes(record.type)) return record;
+      const resolution = evidenceSourceWindow(record, surfaces);
+      const window = resolution.selected;
+      if (!window) {
+        const scope = { ...(record.scope || {}) };
+        delete scope.explicitWindowDays;
+        delete scope.scopeLabel;
+        delete scope.semanticType;
+        const normalized = { ...record, scope, scopeBindingMethod: 'UNRESOLVED', scopeWindowCandidates: resolution.candidates, scopeBindingRejectionReasons: [...new Set(resolution.rejectionReasons)] };
+        delete normalized.explicitWindowDays;
+        delete normalized.windowDays;
+        delete normalized.sourceWindowDays;
+        delete normalized.sourceWindowLabel;
+        delete normalized.sourceWindowSemanticType;
+        delete normalized.sourceWindowSource;
+        return normalized;
+      }
       return {
         ...record,
         activityType: record.activityType || activityTypeForEvidence(record).toLowerCase(),
         value: Number.isFinite(evidenceActivityValue(record)) ? evidenceActivityValue(record) : record.value,
-        scope: { ...(record.scope || {}), explicitWindowDays: window.days, scopeLabel: window.label },
+        scope: { ...(record.scope || {}), explicitWindowDays: window.days, scopeLabel: window.label, semanticType: 'PARTICIPATION' },
         sourceWindowDays: window.days, sourceWindowLabel: window.label,
+        sourceWindowSemanticType: 'PARTICIPATION', sourceWindowSource: window.sourceSurface || record.sourceSurface || record.source || null,
+        scopeBindingMethod: window.bindingMethod,
+        scopeWindowCandidates: resolution.candidates,
+        scopeBindingRejectionReasons: [...new Set(resolution.rejectionReasons)],
         sourceSectionText: record.sourceSectionText || window.sourceText,
         sourceSurface: record.sourceSurface || window.sourceSurface,
         identityMatch: record.identityMatch ?? window.identityMatch ?? null, groupMatch: record.groupMatch ?? window.groupMatch ?? null,
-        scopeMigrationRule: record.scopeMigrationRule || window.migrationRule
+        scopeMigrationRule: `semantic_${String(window.bindingMethod || 'unresolved').toLowerCase()}`
       };
     });
   }
@@ -348,12 +394,18 @@
       const sourceText = record.sourceText || record.description || record.raw || '';
       const parsed = record.activityAt ? parsedActivityDate(record.activityAt, currentIso) : parsedActivityDate(sourceText, currentIso);
       const windowDays = Number(record.scope?.explicitWindowDays ?? record.sourceWindowDays ?? record.explicitWindowDays ?? record.windowDays);
+      const structuredAuthoredWindow = Number.isFinite(windowDays) && /^(?:AUTHORED_GROUP_POST|AUTHORED_GROUP_COMMENT|MEMBER_REACTION_ACTIVITY)$/.test(record.type || '');
       addItem({
         activityType, activityValue: Number.isFinite(evidenceActivityValue(record)) ? evidenceActivityValue(record) : null,
         evidenceType: record.type || null, originalEvidenceType: record.type || null,
         activityAt: parsed?.date || null, datePrecision: parsed?.precision || null, dateParserRule: parsed?.rule || null,
         approximate: Boolean(parsed?.approximate), scopeWindowDays: Number.isFinite(windowDays) ? windowDays : null,
         sourceWindowLabel: record.scope?.scopeLabel || record.sourceWindowLabel || null,
+        sourceWindowSemanticType: record.sourceWindowSemanticType || record.scope?.semanticType || (structuredAuthoredWindow ? 'PARTICIPATION' : null),
+        sourceWindowSource: record.sourceWindowSource || record.sourceSurface || record.source || null,
+        scopeBindingMethod: record.scopeBindingMethod || null,
+        scopeWindowCandidates: record.scopeWindowCandidates || [],
+        scopeBindingRejectionReasons: record.scopeBindingRejectionReasons || [],
         sourceSectionText: record.sourceSectionText || null, sourceSurface: record.sourceSurface || record.source || null,
         sourceText, source: record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null
       });
@@ -382,8 +434,8 @@
     }
     const considered = items.map((item) => {
       if (item.identityMatch === false || item.groupMatch === false) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', recencyReason: 'Positive evidence did not retain a trusted same-member and same-group context' };
-      if (Number.isFinite(item.scopeWindowDays) && item.scopeWindowDays <= policyDays) return { ...item, recency: 'RECENT', recencyEvidenceBasis: 'SOURCE_WINDOW', sourceWindowDays: item.scopeWindowDays, recencyReason: `Facebook explicitly scoped this positive activity to the last ${item.scopeWindowDays} days` };
-      if (Number.isFinite(item.scopeWindowDays) && item.scopeWindowDays > policyDays && !item.activityAt) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', sourceWindowDays: item.scopeWindowDays, recencyReason: `The explicit ${item.scopeWindowDays}-day source window is broader than the ${policyDays}-day inactivity policy` };
+      if (Number.isFinite(item.scopeWindowDays) && item.sourceWindowSemanticType === 'PARTICIPATION' && item.scopeWindowDays <= policyDays) return { ...item, recency: 'RECENT', recencyEvidenceBasis: 'SOURCE_WINDOW', sourceWindowDays: item.scopeWindowDays, recencyReason: `Facebook explicitly scoped this positive activity to the last ${item.scopeWindowDays} days` };
+      if (Number.isFinite(item.scopeWindowDays) && item.sourceWindowSemanticType === 'PARTICIPATION' && item.scopeWindowDays > policyDays && !item.activityAt) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', sourceWindowDays: item.scopeWindowDays, recencyReason: `The explicit ${item.scopeWindowDays}-day source window is broader than the ${policyDays}-day inactivity policy` };
       if (!item.activityAt) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', recencyReason: 'Positive activity had no interpretable date or explicit recent scope' };
       const daysAgo = calendarDayDistance(item.activityAt, currentIso);
       if (item.approximate && Math.abs(daysAgo - policyDays) <= 31) return { ...item, daysAgo, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', recencyReason: 'Approximate activity date could straddle the policy cutoff' };
@@ -505,7 +557,9 @@
         type: `${prefix}${item.activityType}`, confidence: item.recency === 'UNRESOLVED' ? 'ambiguous_recency' : 'explicit_recency',
         activityAt: item.activityAt, daysAgo: item.daysAgo ?? null, recencyPolicyDays: policyDays,
         recencyEvidenceBasis: item.recencyEvidenceBasis, sourceWindowDays: item.sourceWindowDays ?? null,
-        sourceWindowLabel: item.sourceWindowLabel || null, activityType: item.activityType,
+        sourceWindowLabel: item.sourceWindowLabel || null, sourceWindowSemanticType: item.sourceWindowSemanticType || null,
+        sourceWindowSource: item.sourceWindowSource || null, scopeBindingMethod: item.scopeBindingMethod || null,
+        scopeWindowCandidates: item.scopeWindowCandidates || [], scopeBindingRejectionReasons: item.scopeBindingRejectionReasons || [], activityType: item.activityType,
         value: item.activityValue ?? null, sourceSurface: item.sourceSurface || item.source || null,
         originalEvidenceType: item.originalEvidenceType || item.evidenceType || null,
         description: item.recency === 'RECENT' ? `${item.activityType} activity was within the last ${policyDays} days`
@@ -577,5 +631,94 @@
     }, { active: 0, inactiveCandidates: 0, unknown: 0, errors: 0, eligibleInspected: 0, awaitingActivityRecon: 0 });
   }
 
-  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, reassessmentTotals, normalizePositiveEvidenceScopes, isPositiveActivityEvidence, isPrimaryPositiveActivityEvidence, membershipAgeMonths, shiftCalendarMonths, shiftCalendarDays, calendarDayDistance, parsedActivityDate };
+  const TERMINAL_ACTIVITY_CLASSIFICATIONS = new Set(['ACTIVE', 'INACTIVE_CANDIDATE', 'UNKNOWN', 'ERROR']);
+  function memberEligibilityState(member = {}) {
+    if (member.eligibleForActivityReview === true) return 'ELIGIBLE';
+    if (member.groupRole === 'ADMIN' || member.groupRole === 'MODERATOR') return 'EXEMPT';
+    if (['GRACE_PERIOD', 'JOIN_DATE_UNKNOWN', 'EXEMPT', 'ERROR'].includes(member.eligibilityClassification)) return member.eligibilityClassification;
+    return member.eligibleForActivityReview === false ? (member.eligibilityClassification || 'JOIN_DATE_UNKNOWN') : 'NOT_EVALUATED';
+  }
+
+  function memberActivityClassification(member = {}) {
+    const candidates = [
+      member.activityReconState === 'ACTIVE_EVIDENCE_FOUND' ? 'ACTIVE' : null,
+      member.activityReconState === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : null,
+      ['UNKNOWN_ACTIVITY', 'NO_ACTIVITY_EVIDENCE_YET'].includes(member.activityReconState) ? 'UNKNOWN' : null,
+      member.activityReconState === 'INSPECTION_ERROR' ? 'ERROR' : null,
+      member.activityRecon?.finalClassification,
+      member.activityInspection?.classification
+    ];
+    return candidates.find((value) => TERMINAL_ACTIVITY_CLASSIFICATIONS.has(value)) || null;
+  }
+
+  function memberInspectionComplete(member = {}, classification = memberActivityClassification(member)) {
+    if (!classification || member.eligibleForActivityReview !== true) return false;
+    return member.activityInspectionStatus === 'COMPLETE' || Boolean(member.activityInspection?.completedAt) ||
+      ['ACTIVE_EVIDENCE_FOUND', 'INACTIVE_CANDIDATE', 'UNKNOWN_ACTIVITY', 'NO_ACTIVITY_EVIDENCE_YET', 'INSPECTION_ERROR'].includes(member.activityReconState);
+  }
+
+  function computeGroupTotals(members = [], options = {}) {
+    const groupKey = options.groupKey ?? null;
+    const groupMembers = groupKey === null ? [...members] : members.filter((member) => member.groupKey === groupKey);
+    const totals = {
+      discovered: groupMembers.length,
+      eligibilityEvaluated: 0,
+      olderThanMinimumMonths: 0,
+      eligibleInspected: 0,
+      gracePeriod: 0,
+      joinDateUnknown: 0,
+      exemptRoles: 0,
+      ACTIVE: 0,
+      INACTIVE_CANDIDATE: 0,
+      UNKNOWN: 0,
+      ERROR: 0,
+      GRACE_PERIOD: 0,
+      JOIN_DATE_UNKNOWN: 0,
+      EXEMPT: 0,
+      ELIGIBLE_AWAITING_RECON: 0,
+      NOT_EVALUATED: 0,
+      OTHER_EXCLUDED: 0
+    };
+    const eligibilityStates = {};
+    const activityStates = {};
+    for (const member of groupMembers) {
+      const eligibility = memberEligibilityState(member);
+      eligibilityStates[eligibility] = (eligibilityStates[eligibility] || 0) + 1;
+      const evaluated = Boolean(member.eligibilityEvaluatedAt || member.eligibilityEvaluationDate || member.eligibilityRuleVersion || eligibility !== 'NOT_EVALUATED');
+      if (evaluated) totals.eligibilityEvaluated += 1;
+      if (eligibility === 'ELIGIBLE') totals.olderThanMinimumMonths += 1;
+      else if (eligibility === 'GRACE_PERIOD') { totals.gracePeriod += 1; totals.GRACE_PERIOD += 1; }
+      else if (eligibility === 'JOIN_DATE_UNKNOWN') { totals.joinDateUnknown += 1; totals.JOIN_DATE_UNKNOWN += 1; }
+      else if (eligibility === 'EXEMPT') { totals.exemptRoles += 1; totals.EXEMPT += 1; }
+      else if (eligibility === 'ERROR') totals.ERROR += 1;
+      else if (eligibility === 'NOT_EVALUATED') totals.NOT_EVALUATED += 1;
+      else if (eligibility !== 'ELIGIBLE') totals.OTHER_EXCLUDED += 1;
+
+      const activityState = member.activityReconState || member.activityInspectionStatus || 'NOT_STARTED';
+      activityStates[activityState] = (activityStates[activityState] || 0) + 1;
+      if (eligibility !== 'ELIGIBLE') continue;
+      const classification = memberActivityClassification(member);
+      if (memberInspectionComplete(member, classification)) {
+        totals.eligibleInspected += 1;
+        totals[classification] += 1;
+      } else totals.ELIGIBLE_AWAITING_RECON += 1;
+    }
+    totals.aggregation = {
+      source: 'persisted_members_store', groupKey,
+      aggregatedAt: options.now ? shiftCalendarMonths(options.now, 0) : new Date().toISOString(),
+      persistedMembersRead: groupMembers.length,
+      eligibilityStates,
+      activityStates
+    };
+    // Compatibility aliases used by existing status messages. Canonical export/UI
+    // classification keys remain the uppercase fields above.
+    totals.active = totals.ACTIVE;
+    totals.inactiveCandidates = totals.INACTIVE_CANDIDATE;
+    totals.unknown = totals.UNKNOWN;
+    totals.errors = totals.ERROR;
+    totals.awaitingActivityRecon = totals.ELIGIBLE_AWAITING_RECON;
+    return totals;
+  }
+
+  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, reassessmentTotals, computeGroupTotals, memberEligibilityState, memberActivityClassification, normalizePositiveEvidenceScopes, isPositiveActivityEvidence, isPrimaryPositiveActivityEvidence, membershipAgeMonths, shiftCalendarMonths, shiftCalendarDays, calendarDayDistance, parsedActivityDate };
 })();
