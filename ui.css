@@ -57,6 +57,7 @@
 .fbga-review-label { font-weight: 700; }
 .fbga-review-actions { margin-top: 14px; }
 .fbga-review-filters { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 16px; }
+.fbga-review-filters select { width: 100%; min-height: 36px; padding: 6px; border: 1px solid #7b8794; border-radius: 5px; color: #17202a; background: #fff; font: 600 12px/1.2 system-ui, sans-serif; }
 .fbga-button.fbga-filter-active { border-color: #263d69; background: #263d69; }
 .fbga-conflict { padding: 10px; color: #7e2020; background: #ffeaea; border: 2px solid #a82828; border-radius: 5px; font-weight: 800; }
 .fbga-simulate { min-height: 54px; border: 3px solid #7b2c00; color: #3d1600; background: #ffcf87; }

@@ -24,6 +24,7 @@
       const defaults = {
         key: 'global',
         gracePeriodMonths: 6,
+        inactivityRecencyDays: 180,
         operationDelayMs: 1500,
         reconNavigationDelayMs: 3000,
         reconBatchSize: 1,
@@ -36,10 +37,12 @@
       const months = Number(stored?.gracePeriodMonths);
       const batchSize = stored?.reconBatchSize === 'all' ? 'all' : Number(stored?.reconBatchSize);
       const navigationDelay = Number(stored?.reconNavigationDelayMs);
+      const recencyDays = Number(stored?.inactivityRecencyDays);
       return {
         ...defaults,
         ...(stored || {}),
         gracePeriodMonths: Number.isInteger(months) && months >= 0 && months <= 120 ? months : 6,
+        inactivityRecencyDays: [90, 120, 180, 270, 365].includes(recencyDays) ? recencyDays : 180,
         reconBatchSize: batchSize === 'all' || [1, 5, 10, 25, 50, 100].includes(batchSize) ? batchSize : 1,
         inspectionTabBehavior: stored?.inspectionTabBehavior === 'visible' ? 'visible' : 'background',
         reconNavigationDelayMs: Number.isFinite(navigationDelay) && navigationDelay >= 1000 && navigationDelay <= 60000 ? navigationDelay : 3000

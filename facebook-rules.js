@@ -562,9 +562,10 @@
     const rawText = String(document.querySelector('[role="main"]')?.innerText || document.body?.innerText || '');
     const lines = rawText.split(/\n+/).map(cleanText).filter(Boolean);
     const attributionPattern = /\bposted to\b|\bactions for this post by\b|\breceived\s+\d+\s+(?:comments?|reactions?)\s+on\s+(?:her|his|their)\s+comment\b|\bcomment by\b|(?:'s|’s)\s+comment\b/i;
+    const activityDatePattern = /\b(?:today|yesterday|(?:about\s+)?(?:\d+|a|one)\s+(?:days?|weeks?|months?|years?)\s+ago|(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,\s*\d{4})?|\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2})\b/i;
     const relevantLines = lines.filter((line) => /^(?:member|group|recent) activity\b|\b(?:posts?|comments?|reactions?|likes?|contributions?|engagement|participation)\s*[:·-]?\s*\d+\b|\b\d+\s+(?:posts?|comments?|reactions?|likes?|contributions?)\b|\bno\s+(?:activity|posts?|comments?|reactions?|contributions?)\b|\blike\s*:\s*\d+\s+(?:people|persons?)\b/i.test(line) || attributionPattern.test(line)).map((line) => line.slice(0, 320)).slice(0, 140);
     const sectionContexts = [];
-    const sectionPattern = /^(?:member summary|participation(?:\s+last\s+\d+\s+days?)?|recent activity|group posts?|comments?|member activity|group activity)$/i;
+    const sectionPattern = /^(?:member summary|participation(?:\s+last\s+\d+\s+days?)?|recent activity|group posts?|comments?|contributions?|member activity|group activity)$/i;
     const sectionNodes = [...new Set([...document.querySelectorAll('h1, h2, h3, [role="heading"], [aria-label]')])].filter(isVisible);
     for (const heading of sectionNodes) {
       const label = controlLabel(heading);
@@ -587,6 +588,8 @@
     const rangeIndicators = relevantLines.filter((line) => /last|past|recent|this (?:week|month|year)|all[- ]time|lifetime|since joining/i.test(line)).slice(0, 20);
     const emptyStateText = relevantLines.find((line) => /\bno\s+(?:activity|posts?|comments?|reactions?|contributions?)\b/i.test(line)) || null;
     const scope = assessActivityScope(combined);
+    const activityDateCandidates = [...new Set([...document.querySelectorAll('[role="main"] time, [role="main"] abbr, [role="main"] a[aria-label], [role="main"] span[aria-label]')]
+      .filter(isVisible).map((node) => cleanText(node.getAttribute('aria-label') || node.textContent)).map((text) => text.match(activityDatePattern)?.[0] || null).filter(Boolean))].slice(0, 50);
     return {
       label: currentRoute?.subroute || 'group-scoped member profile', route: currentUrl.pathname, heading: headings[0] || null, headings,
       semanticControls, candidateRoutes: routes, relevantVisibleText: relevantLines, sectionContexts, activity: observation.activity,
@@ -596,7 +599,8 @@
         observed: [`Rendered route ${currentUrl.pathname}`, ...(headings[0] ? [`Page heading: ${headings[0]}`] : []), ...(activityTypesObserved.length ? [`Explicit activity fields visible: ${activityTypesObserved.join(', ')}`] : []), ...(emptyStateText ? [`Empty-state wording: ${emptyStateText}`] : [])],
         inferred: [],
         unknown: ['Whether this surface covers all group participation', 'Whether results are ranked, selected, filtered, or time-bounded unless explicitly stated', 'Whether absent activity types are represented elsewhere']
-      }
+      },
+      activityDateCandidates
     };
   }
 
@@ -621,6 +625,8 @@
     const canonical = Boolean(route && !route.subroute);
     for (const context of surface.sectionContexts || []) {
       if (!/member summary|recent activity|member activity|group activity/i.test(context.label || '')) continue;
+      const windowMatch = String(context.text || '').match(/(?:participation\s+)?last\s+(\d+)\s+days?/i);
+      const explicitWindowDays = windowMatch ? Number(windowMatch[1]) : null;
       for (const match of String(context.text || '').matchAll(countPattern)) {
         const value = parseCount(match[1]);
         const activityType = /post/i.test(match[2]) ? 'posts' : /comment/i.test(match[2]) ? 'comments' : 'reactions';
@@ -631,7 +637,15 @@
         else if (!(value > 0)) add(candidate, false, 'Zero counts do not establish lifetime inactivity or positive activity');
         else add(candidate, true, null, {
           type: activityType === 'reactions' ? 'MEMBER_REACTION_ACTIVITY' : 'MEMBER_ACTIVITY_SUMMARY', confidence: 'explicit', activityType, value,
-          description: `${context.label} displayed ${match[0]}`, source: context.label
+          explicitWindowDays,
+          ...(explicitWindowDays ? { scope: { explicitWindowDays, scopeLabel: windowMatch[0] }, sourceWindowDays: explicitWindowDays, sourceWindowLabel: windowMatch[0] } : {}),
+          sourceSectionText: (() => {
+            const text = String(context.text || '');
+            const start = Math.max(0, Math.min(windowMatch?.index ?? match.index, match.index) - 80);
+            return text.slice(start, Math.min(text.length, match.index + match[0].length + 160));
+          })(),
+          sourceSurface: surface.label || 'group-scoped member profile', identityMatch: true, groupMatch,
+          description: `${context.label} displayed ${match[0]}${explicitWindowDays ? ` within Facebook's ${windowMatch[0]} context` : ''}`, source: context.label
         });
       }
     }
@@ -665,7 +679,7 @@
     }
     for (const control of surface.semanticControls || []) {
       const text = cleanText(control.ariaLabel || control.label);
-      if (!/comment/i.test(text) || !/\bby\b|(?:'s|’s)\s+comment/i.test(text)) continue;
+      if (!/\bcomments?\b/i.test(text) || !/\bby\b|(?:'s|’s)\s+comment/i.test(text)) continue;
       const normalized = normalizeIdentityText(text);
       const identityMatch = normalized.includes(`by ${normalizedMember}`) || normalized.includes(`${normalizedMember}'s comment`);
       add({ candidate: text, context: 'Comment link/control', identityMatch }, identityMatch && groupMatch,

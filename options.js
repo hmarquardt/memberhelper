@@ -8,6 +8,7 @@
   async function load() {
     const settings = await db.getSettings();
     document.getElementById('grace-period').value = settings.gracePeriodMonths;
+    document.getElementById('inactivity-window').value = String(settings.inactivityRecencyDays);
     document.getElementById('operation-delay').value = settings.operationDelayMs;
     document.getElementById('recon-delay').value = settings.reconNavigationDelayMs;
     document.getElementById('recon-batch').value = String(settings.reconBatchSize);
@@ -23,6 +24,7 @@
       ...current,
       key: 'global',
       gracePeriodMonths: Number(document.getElementById('grace-period').value),
+      inactivityRecencyDays: Number(document.getElementById('inactivity-window').value),
       operationDelayMs: Number(document.getElementById('operation-delay').value),
       reconNavigationDelayMs: Number(document.getElementById('recon-delay').value),
       reconBatchSize: document.getElementById('recon-batch').value === 'all' ? 'all' : Number(document.getElementById('recon-batch').value),
@@ -32,7 +34,7 @@
       updatedAt: new Date().toISOString()
     };
     await db.put('settings', settings);
-    status.textContent = 'Settings saved. Reload an open Facebook tab to apply them to a new scan.';
+    status.textContent = 'Settings saved. Reload an open Facebook tab; use Reassess Stored Results to apply a changed inactivity window to captured evidence.';
   });
 
   const clearDialog = document.getElementById('clear-audit-dialog');

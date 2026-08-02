@@ -87,6 +87,7 @@
       paginationObserved: surface.paginationObserved, filterLabels: surface.filterLabels,
       activeFilterLabels: surface.activeFilterLabels || [],
       rangeIndicators: surface.rangeIndicators, emptyStateText: surface.emptyStateText,
+      activityDateCandidates: surface.activityDateCandidates || [],
       scope: surface.scope, semantics: surface.semantics,
       controlInteraction: surface.controlInteraction || null,
       loadStatus: surface.loadStatus || 'success', identityMatch: surface.identityMatch !== false,
@@ -96,12 +97,26 @@
     };
   }
 
+  const POSITIVE_EVIDENCE_PATTERN = /^(?:MEMBER_ACTIVITY_SUMMARY|MEMBER_REACTION_ACTIVITY|AUTHORED_GROUP_POST|AUTHORED_GROUP_COMMENT|RECENT_GROUP_|STALE_GROUP_|UNDATED_GROUP_)/;
+  function storedPositiveEvidence(member, classification = null) {
+    const candidates = [
+      ...(member.activityRecon?.positiveEvidence || []),
+      ...(member.activityInspection?.evidence || []),
+      ...(classification?.evidence || [])
+    ].filter((item) => POSITIVE_EVIDENCE_PATTERN.test(item?.type || ''));
+    const primary = candidates.filter(root.classifier.isPrimaryPositiveActivityEvidence);
+    return root.facebookRules.dedupeEvidence(primary.length ? primary : candidates);
+  }
+
   async function persistRecon(member, session, reconState, reason) {
     const completedAt = now();
-    const positiveEvidence = root.facebookRules.dedupeEvidence(session.positiveEvidence || []);
+    const settings = await root.db.getSettings();
+    const inputPositiveEvidence = root.facebookRules.dedupeEvidence(session.positiveEvidence || []);
     const inactivityAssessment = root.classifier.inactivityAssessment(session.surfacesObserved || [], {
-      positiveEvidence, surfaceAttempts: session.surfaceAttempts || [], materialError: reconState === 'INSPECTION_ERROR'
+      positiveEvidence: inputPositiveEvidence, surfaceAttempts: session.surfaceAttempts || [], activityControlInteractions: session.activityControlInteractions || [],
+      inactivityRecencyDays: settings.inactivityRecencyDays, materialError: reconState === 'INSPECTION_ERROR'
     });
+    const positiveEvidence = inactivityAssessment.normalizedPositiveEvidence || inputPositiveEvidence;
     const classification = inactivityAssessment.classification;
     const effectiveReconState = classification === 'ACTIVE' ? 'ACTIVE_EVIDENCE_FOUND' : classification === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : classification === 'ERROR' ? 'INSPECTION_ERROR' : reconState;
     const evidence = root.facebookRules.dedupeEvidence([...positiveEvidence, ...(inactivityAssessment.evidence || [])]);
@@ -133,6 +148,7 @@
       key: member.key, memberKey: member.key, groupKey: member.groupKey, displayName: member.displayName,
       classification, method: activityInspection.method, reason: inactivityAssessment.reason || reason, evidence,
       inactivityScore: inactivityAssessment.inactivityScore, inactivityConfidence: inactivityAssessment.confidence,
+      inactivityRecencyDays: settings.inactivityRecencyDays, recencyAssessment: inactivityAssessment.recencyAssessment,
       minimumCoverageMet: inactivityAssessment.minimumCoverageMet, inactivityAssessment,
       eligibleForActivityReview: true, eligibilityReason: member.eligibilityReason,
       minimumMembershipMonths: member.minimumMembershipMonths, eligibleDate: member.eligibleDate,
@@ -375,7 +391,17 @@
     session.positiveEvidence = root.facebookRules.dedupeEvidence([...(session.positiveEvidence || []), ...positive.evidence]);
     setStage(`Activity surface detected: ${surface.heading || surface.label || location.pathname}`);
     if (session.positiveEvidence.length) {
-      await finishWorker(member, session, 'ACTIVE_EVIDENCE_FOUND', 'Explicit positive group-specific participation evidence was observed'); return;
+      const settings = await root.db.getSettings();
+      const provisional = root.classifier.inactivityAssessment(session.surfacesObserved || [], {
+        positiveEvidence: session.positiveEvidence, surfaceAttempts: session.surfaceAttempts || [],
+        activityControlInteractions: session.activityControlInteractions || [], inactivityRecencyDays: settings.inactivityRecencyDays
+      });
+      if (provisional.classification === 'ACTIVE') {
+        await finishWorker(member, session, 'ACTIVE_EVIDENCE_FOUND', `Recent group participation was observed within the ${settings.inactivityRecencyDays}-day policy window`); return;
+      }
+      setStage(provisional.recencyAssessment?.undatedPositiveActivityFound
+        ? 'Authored activity found, but its recency is unresolved; continuing safe coverage inspection…'
+        : 'Historical activity found outside the recency window; continuing inactivity assessment…');
     }
     if (pendingControl) {
       await navigateBackToCanonical(session, `Finished ${pendingControl.activityType === 'COMMENTS' ? 'Comments' : 'Posts'} coverage; returning to member profile…`);
@@ -552,43 +578,79 @@
   async function reassessExistingUnknowns() {
     const key = groupKey();
     if (!key) throw new Error('Facebook group identity is unavailable');
-    const members = (await root.db.getAll('members')).filter((member) => member.groupKey === key && member.eligibleForActivityReview === true &&
-      (member.activityReconState === 'UNKNOWN_ACTIVITY' || member.activityReconState === 'NO_ACTIVITY_EVIDENCE_YET') && member.activityRecon?.surfacesObserved?.length);
-    const totals = { examined: 0, inactiveCandidates: 0, unknown: 0, errors: 0, queuedForFacebookRevisit: 0 };
+    const settings = await root.db.getSettings();
+    const classifications = new Map((await root.db.getAll('classifications')).map((item) => [item.memberKey || item.key, item]));
+    const members = (await root.db.getAll('members')).filter((member) => {
+      const stored = classifications.get(member.key);
+      const unknown = member.activityReconState === 'UNKNOWN_ACTIVITY' || member.activityReconState === 'NO_ACTIVITY_EVIDENCE_YET';
+      const policyChanged = stored?.activityInspected && stored.inactivityRecencyDays !== settings.inactivityRecencyDays;
+      const queuedByPriorReassessment = member.activityReconState === 'AWAITING_ACTIVITY_RECON' && member.activityRecon?.reassessmentUsedStoredEvidence === true;
+      const hasStoredReconMaterial = Boolean(member.activityRecon?.surfacesObserved?.length || storedPositiveEvidence(member, stored).length);
+      return member.groupKey === key && member.eligibleForActivityReview === true && (unknown || policyChanged || queuedByPriorReassessment) && hasStoredReconMaterial;
+    });
+    const totals = { examined: 0, reassessedActive: 0, reassessedInactiveCandidates: 0, reassessedUnknown: 0, reassessedErrors: 0, queuedForFacebookRevisit: 0 };
     for (const member of members) {
       totals.examined += 1;
-      const recon = member.activityRecon;
+      const recon = member.activityRecon || {};
+      const previous = classifications.get(member.key) || null;
+      const legacyPositiveEvidence = storedPositiveEvidence(member, previous);
       const assessment = root.classifier.inactivityAssessment(recon.surfacesObserved || [], {
-        positiveEvidence: recon.positiveEvidence || [], surfaceAttempts: recon.inactivityAssessment?.coverage?.surfacesAttempted || recon.surfaceAttempts || []
+        positiveEvidence: legacyPositiveEvidence, surfaceAttempts: recon.inactivityAssessment?.coverage?.surfacesAttempted || recon.surfaceAttempts || [],
+        activityControlInteractions: recon.activityControlInteractions || [], inactivityRecencyDays: settings.inactivityRecencyDays
       });
+      const normalizedPositiveEvidence = assessment.normalizedPositiveEvidence || legacyPositiveEvidence;
       const revisitDecision = root.classifier.reassessmentNeedsFacebook(assessment);
       const needsRevisit = revisitDecision.needed;
-      const reconState = assessment.classification === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : assessment.classification === 'ERROR' ? 'INSPECTION_ERROR' : needsRevisit ? 'AWAITING_ACTIVITY_RECON' : 'UNKNOWN_ACTIVITY';
-      totals[assessment.classification === 'INACTIVE_CANDIDATE' ? 'inactiveCandidates' : assessment.classification === 'ERROR' ? 'errors' : 'unknown'] += 1;
+      const reconState = assessment.classification === 'ACTIVE' ? 'ACTIVE_EVIDENCE_FOUND' : assessment.classification === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : assessment.classification === 'ERROR' ? 'INSPECTION_ERROR' : needsRevisit ? 'AWAITING_ACTIVITY_RECON' : 'UNKNOWN_ACTIVITY';
+      totals[assessment.classification === 'ACTIVE' ? 'reassessedActive' : assessment.classification === 'INACTIVE_CANDIDATE' ? 'reassessedInactiveCandidates' : assessment.classification === 'ERROR' ? 'reassessedErrors' : 'reassessedUnknown'] += 1;
       if (needsRevisit) totals.queuedForFacebookRevisit += 1;
       const assessedAt = now();
-      const evidence = root.facebookRules.dedupeEvidence([...(recon.positiveEvidence || []), ...(assessment.evidence || [])]);
+      const evidence = root.facebookRules.dedupeEvidence([...normalizedPositiveEvidence, ...(assessment.evidence || [])]);
       const updatedRecon = {
-        ...recon, inactivityAssessment: assessment, finalReconState: reconState, finalClassification: assessment.classification,
+        ...recon, positiveEvidence: normalizedPositiveEvidence, inactivityAssessment: assessment, finalReconState: reconState, finalClassification: assessment.classification,
         reassessedAt: assessedAt, reassessmentUsedStoredEvidence: true, reassessmentNeedsFacebook: needsRevisit,
         reassessmentMissingActivityTypes: revisitDecision.missingActivityTypes,
         reassessmentPotentialScore: revisitDecision.potentialScore,
         reassessmentRevisitReason: revisitDecision.reason, reason: assessment.reason
       };
       const updatedInspection = { ...(member.activityInspection || {}), method: 'stored_surface_inactivity_reassessment', classification: assessment.classification, reason: assessment.reason, evidence, inactivityAssessment: assessment, completedAt: needsRevisit ? null : (member.activityInspection?.completedAt || assessedAt) };
-      await root.db.put('members', { ...member, activityRecon: updatedRecon, activityReconState: reconState, activityInspection: updatedInspection, activityInspectionStatus: needsRevisit ? 'AWAITING_RECON' : 'COMPLETE' });
-      const previous = await root.db.get('classifications', member.key);
+      await root.db.put('members', {
+        ...member, eligibilityEvaluatedAt: assessedAt, eligibilityEvaluationDate: root.classifier.shiftCalendarMonths(new Date(), 0),
+        activityRecon: updatedRecon, activityReconState: reconState, activityInspection: updatedInspection,
+        activityInspectionStatus: needsRevisit ? 'AWAITING_RECON' : 'COMPLETE'
+      });
       await root.db.put('classifications', {
         ...(previous || {}), key: member.key, memberKey: member.key, groupKey: member.groupKey, displayName: member.displayName,
         classification: assessment.classification, method: 'stored_surface_inactivity_reassessment', reason: assessment.reason, evidence,
         inactivityScore: assessment.inactivityScore, inactivityConfidence: assessment.confidence, minimumCoverageMet: assessment.minimumCoverageMet,
-        inactivityAssessment: assessment, activityInspected: !needsRevisit, inspectedAt: needsRevisit ? null : assessedAt
+        inactivityRecencyDays: settings.inactivityRecencyDays, recencyAssessment: assessment.recencyAssessment,
+        inactivityAssessment: assessment, activityInspected: !needsRevisit, inspectedAt: needsRevisit ? null : assessedAt,
+        eligibleForActivityReview: true, eligibilityReason: member.eligibilityReason,
+        minimumMembershipMonths: member.minimumMembershipMonths, eligibleDate: member.eligibleDate,
+        membershipAgeMonths: member.membershipAgeMonths, membershipAgeMonthsApprox: member.membershipAgeMonthsApprox ?? null,
+        joinDateEvaluated: member.joinDate || null, joinDateConfidenceEvaluated: member.joinDateConfidence || null,
+        joinDateRawEvaluated: member.joinDateRaw || null, joinDatePrecisionEvaluated: member.joinDatePrecision || null,
+        joinParserRuleEvaluated: member.joinParserRule || null, groupRoleEvaluated: member.groupRole || null,
+        activityEvidenceFingerprint: JSON.stringify(member.activity || {}), eligibilityRuleVersion: 3,
+        eligibilityEvaluationDate: root.classifier.shiftCalendarMonths(new Date(), 0)
       });
+      const decision = await root.db.get('manualDecisions', member.key);
+      const conflict = root.classifier.manualDecisionConflict(assessment.classification, decision);
+      if (conflict) await root.db.put('manualDecisions', { ...decision, conflict: { ...conflict, detectedAt: assessedAt }, updatedAt: assessedAt });
       await root.db.put('diagnostics', { at: assessedAt, severity: 'unknown_reassessment', memberKey: member.key, displayName: member.displayName, usedStoredEvidence: true, queuedForFacebookRevisit: needsRevisit, revisitDecision, assessment });
     }
-    await root.scanner.refreshCounts();
+    const refreshed = await root.scanner.refreshCounts();
+    const refreshedMemberByKey = new Map(refreshed.members.map((member) => [member.key, member]));
+    const aggregate = root.classifier.reassessmentTotals(refreshed.classifications.map((record) => ({
+      ...record, activityReconState: refreshedMemberByKey.get(record.memberKey || record.key)?.activityReconState || null
+    })));
+    Object.assign(totals, aggregate);
+    await root.db.put('diagnostics', {
+      at: now(), severity: 'reassessment_summary', groupKey: key,
+      inactivityRecencyDays: settings.inactivityRecencyDays, totals
+    });
     await eligibleQueue();
-    setStage(`Reassessed ${totals.examined} existing UNKNOWN records: ${totals.inactiveCandidates} candidates, ${totals.queuedForFacebookRevisit} queued for additional Facebook coverage.`);
+    setStage(`Reassessed ${totals.examined} stored results under the ${settings.inactivityRecencyDays}-day policy. Current totals: ${totals.active} active, ${totals.inactiveCandidates} candidates, ${totals.unknown} unknown; ${totals.queuedForFacebookRevisit} newly queued for additional Facebook coverage.`);
     return totals;
   }
 

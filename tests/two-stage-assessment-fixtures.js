@@ -47,7 +47,7 @@
       return ['Additional surface failure remains UNKNOWN', result.classification === 'UNKNOWN'];
     },
     () => {
-      const positive = [{ type: 'AUTHORED_GROUP_POST', confidence: 'explicit', description: 'Hidden post attribution found', source: 'Group Posts' }];
+      const positive = [{ type: 'AUTHORED_GROUP_POST', confidence: 'explicit', explicitWindowDays: 30, description: 'Hidden post attribution found in the Last 30 days activity context', source: 'Group Posts' }];
       const result = classifier.inactivityAssessment(candidateSurfaces(), { positiveEvidence: positive });
       return ['Zero counts plus hidden positive becomes ACTIVE', result.classification === 'ACTIVE'];
     },

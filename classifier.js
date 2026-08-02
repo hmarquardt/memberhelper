@@ -180,9 +180,238 @@
     try { return new URL(value, 'https://www.facebook.com').pathname; } catch (_) { return String(value || ''); }
   }
 
+  function shiftCalendarDays(value, dayDelta) {
+    const parts = dateParts(value);
+    if (!parts || !Number.isInteger(dayDelta)) return null;
+    const shifted = new Date(parts.year, parts.month - 1, parts.day + dayDelta, 12);
+    return isoDate({ year: shifted.getFullYear(), month: shifted.getMonth() + 1, day: shifted.getDate() });
+  }
+
+  function calendarDayDistance(older, newer) {
+    const start = dateParts(older);
+    const end = dateParts(newer);
+    if (!start || !end) return null;
+    const startUtc = Date.UTC(start.year, start.month - 1, start.day);
+    const endUtc = Date.UTC(end.year, end.month - 1, end.day);
+    return Math.round((endUtc - startUtc) / 86400000);
+  }
+
+  const MONTHS = {
+    january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+    july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
+    jan: 1, feb: 2, mar: 3, apr: 4, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12
+  };
+
+  function parsedActivityDate(raw, now = new Date()) {
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    const current = dateParts(now);
+    if (!text || !current) return null;
+    const currentIso = isoDate(current);
+    const valid = (parts, rule, precision = 'exact', matchedText = text) => {
+      const value = dateParts(isoDate(parts));
+      return value ? { date: isoDate(value), raw: text, matchedText, rule, precision, approximate: precision === 'approximate' } : null;
+    };
+    let match = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+    if (match) return valid({ year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) }, 'iso_date', 'exact', match[0]);
+    match = text.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/);
+    if (match) return valid({ year: Number(match[3]), month: Number(match[1]), day: Number(match[2]) }, 'numeric_month_day_year', 'exact', match[0]);
+    match = text.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/i);
+    if (match) {
+      let year = match[3] ? Number(match[3]) : current.year;
+      let result = valid({ year, month: MONTHS[match[1].toLowerCase()], day: Number(match[2]) }, match[3] ? 'month_day_year' : 'month_day_inferred_year', match[3] ? 'exact' : 'inferred_year', match[0]);
+      if (result && !match[3] && result.date > currentIso) {
+        year -= 1;
+        result = valid({ year, month: MONTHS[match[1].toLowerCase()], day: Number(match[2]) }, 'month_day_inferred_previous_year', 'inferred_year', match[0]);
+      }
+      return result;
+    }
+    if (/\btoday\b/i.test(text)) return { date: currentIso, raw: text, matchedText: 'today', rule: 'relative_today', precision: 'relative_exact', approximate: false };
+    if (/\byesterday\b/i.test(text)) return { date: shiftCalendarDays(currentIso, -1), raw: text, matchedText: 'yesterday', rule: 'relative_yesterday', precision: 'relative_exact', approximate: false };
+    match = text.match(/\b(?:about\s+)?(\d+)\s+(days?|weeks?|months?|years?)\s+ago\b/i);
+    if (match) {
+      const amount = Number(match[1]);
+      const unit = match[2].toLowerCase();
+      if (/^day/.test(unit)) return { date: shiftCalendarDays(currentIso, -amount), raw: text, matchedText: match[0], rule: 'relative_days', precision: 'relative_exact', approximate: false };
+      if (/^week/.test(unit)) return { date: shiftCalendarDays(currentIso, -(amount * 7)), raw: text, matchedText: match[0], rule: 'relative_weeks', precision: 'relative_exact', approximate: false };
+      const months = /^year/.test(unit) ? amount * 12 : amount;
+      return { date: shiftCalendarMonths(currentIso, -months), raw: text, matchedText: match[0], rule: /^year/.test(unit) ? 'relative_years' : 'relative_months', precision: 'approximate', approximate: true };
+    }
+    match = text.match(/\b(?:about\s+)?(?:a|one)\s+(day|week|month|year)\s+ago\b/i);
+    if (match) {
+      const unit = match[1].toLowerCase();
+      if (unit === 'day') return { date: shiftCalendarDays(currentIso, -1), raw: text, matchedText: match[0], rule: 'relative_one_day', precision: 'relative_exact', approximate: false };
+      if (unit === 'week') return { date: shiftCalendarDays(currentIso, -7), raw: text, matchedText: match[0], rule: 'relative_one_week', precision: 'relative_exact', approximate: false };
+      return { date: shiftCalendarMonths(currentIso, unit === 'year' ? -12 : -1), raw: text, matchedText: match[0], rule: unit === 'year' ? 'relative_one_year' : 'relative_one_month', precision: 'approximate', approximate: true };
+    }
+    return null;
+  }
+
+  function activityTypeForEvidence(item = {}) {
+    const value = `${item.activityType || ''} ${item.type || ''} ${item.description || ''}`;
+    if (/comment/i.test(value)) return 'COMMENT';
+    if (/reaction|like/i.test(value)) return 'REACTION';
+    if (/post/i.test(value)) return 'POST';
+    return 'ACTIVITY';
+  }
+
+  function isPositiveActivityEvidence(item = {}) {
+    return /^(?:MEMBER_ACTIVITY_SUMMARY|MEMBER_REACTION_ACTIVITY|AUTHORED_GROUP_POST|AUTHORED_GROUP_COMMENT|RECENT_GROUP_|STALE_GROUP_|UNDATED_GROUP_)/.test(item.type || '');
+  }
+
+  function isPrimaryPositiveActivityEvidence(item = {}) {
+    return /^(?:MEMBER_ACTIVITY_SUMMARY|MEMBER_REACTION_ACTIVITY|AUTHORED_GROUP_POST|AUTHORED_GROUP_COMMENT)$/.test(item.type || '');
+  }
+
+  function explicitSourceWindow(value) {
+    const text = String(value || '').replace(/\s+/g, ' ').trim();
+    const match = text.match(/\b((?:participation\s+)?last\s+(\d+)\s+days?)\b/i);
+    if (!match) return null;
+    const days = Number(match[2]);
+    return Number.isInteger(days) && days > 0 ? { days, label: match[1], text } : null;
+  }
+
+  function evidenceActivityValue(record = {}) {
+    if (record.value !== null && record.value !== undefined && Number.isFinite(Number(record.value))) return Number(record.value);
+    const type = activityTypeForEvidence(record).toLowerCase();
+    const match = String(record.description || '').match(new RegExp(`\\b(\\d[\\d,.]*)\\s+${type}s?\\b`, 'i'));
+    return match ? Number(match[1].replace(/,/g, '')) : null;
+  }
+
+  function evidenceSourceWindow(record, surfaces) {
+    const structuredDays = Number(record.scope?.explicitWindowDays ?? record.sourceWindowDays ?? record.explicitWindowDays ?? record.windowDays);
+    if (Number.isInteger(structuredDays) && structuredDays > 0) {
+      return {
+        days: structuredDays,
+        label: record.scope?.scopeLabel || record.sourceWindowLabel || `Last ${structuredDays} days`,
+        sourceText: record.sourceSectionText || record.sourceText || record.description || null,
+        sourceSurface: record.sourceSurface || record.source || null,
+        identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null,
+        migrationRule: record.scope?.explicitWindowDays ? 'structured_scope' : 'legacy_evidence_window_field'
+      };
+    }
+    for (const value of [record.sourceSectionText, record.sourceText, record.description, record.source, record.context]) {
+      const direct = explicitSourceWindow(value);
+      if (direct) return { days: direct.days, label: direct.label, sourceText: direct.text, sourceSurface: record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null, migrationRule: 'explicit_window_in_evidence_text' };
+    }
+    if (!['MEMBER_ACTIVITY_SUMMARY', 'MEMBER_REACTION_ACTIVITY'].includes(record.type)) return null;
+    const activityType = activityTypeForEvidence(record);
+    const value = evidenceActivityValue(record);
+    const normalizedSource = String(record.source || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    for (const surface of surfaces) {
+      if (surface.identityMatch === false || surface.groupMatch === false) continue;
+      for (const context of surface.sectionContexts || []) {
+        const window = explicitSourceWindow(`${context.label || ''} ${context.text || ''}`);
+        if (!window) continue;
+        const contextText = String(context.text || '');
+        const sourceMatches = normalizedSource && String(context.label || '').trim().toLowerCase() === normalizedSource;
+        const valueMatches = Number.isFinite(value) && new RegExp(`\\b${value}\\s+${activityType.toLowerCase()}s?\\b`, 'i').test(contextText);
+        if (!sourceMatches && !valueMatches) continue;
+        return {
+          days: window.days, label: window.label, sourceText: window.text.slice(0, 600),
+          sourceSurface: surface.label || record.source || null,
+          identityMatch: surface.identityMatch ?? null, groupMatch: surface.groupMatch ?? null,
+          migrationRule: valueMatches ? 'stored_summary_window_and_value_match' : 'stored_summary_window_and_source_match'
+        };
+      }
+    }
+    return null;
+  }
+
+  function normalizePositiveEvidenceScopes(positiveEvidence = [], surfaces = []) {
+    return positiveEvidence.map((record) => {
+      const window = evidenceSourceWindow(record, surfaces);
+      if (!window) return record;
+      return {
+        ...record,
+        activityType: record.activityType || activityTypeForEvidence(record).toLowerCase(),
+        value: Number.isFinite(evidenceActivityValue(record)) ? evidenceActivityValue(record) : record.value,
+        scope: { ...(record.scope || {}), explicitWindowDays: window.days, scopeLabel: window.label },
+        sourceWindowDays: window.days, sourceWindowLabel: window.label,
+        sourceSectionText: record.sourceSectionText || window.sourceText,
+        sourceSurface: record.sourceSurface || window.sourceSurface,
+        identityMatch: record.identityMatch ?? window.identityMatch ?? null, groupMatch: record.groupMatch ?? window.groupMatch ?? null,
+        scopeMigrationRule: record.scopeMigrationRule || window.migrationRule
+      };
+    });
+  }
+
+  function recencyAssessmentForEvidence(positiveEvidence, surfaces, options, currentIso, policyDays) {
+    const cutoffDate = shiftCalendarDays(currentIso, -policyDays);
+    const explicitItems = Array.isArray(options.activityItems) ? options.activityItems : [];
+    const items = [];
+    const addItem = (item) => {
+      const key = `${item.activityType}|${item.activityAt || ''}|${item.scopeWindowDays || ''}|${item.sourceText || ''}`;
+      if (!items.some((existing) => existing.key === key)) items.push({ ...item, key });
+    };
+    for (const record of [...explicitItems, ...positiveEvidence]) {
+      const activityType = record.activityType ? String(record.activityType).replace(/s$/i, '').toUpperCase() : activityTypeForEvidence(record);
+      const sourceText = record.sourceText || record.description || record.raw || '';
+      const parsed = record.activityAt ? parsedActivityDate(record.activityAt, currentIso) : parsedActivityDate(sourceText, currentIso);
+      const windowDays = Number(record.scope?.explicitWindowDays ?? record.sourceWindowDays ?? record.explicitWindowDays ?? record.windowDays);
+      addItem({
+        activityType, activityValue: Number.isFinite(evidenceActivityValue(record)) ? evidenceActivityValue(record) : null,
+        evidenceType: record.type || null, originalEvidenceType: record.type || null,
+        activityAt: parsed?.date || null, datePrecision: parsed?.precision || null, dateParserRule: parsed?.rule || null,
+        approximate: Boolean(parsed?.approximate), scopeWindowDays: Number.isFinite(windowDays) ? windowDays : null,
+        sourceWindowLabel: record.scope?.scopeLabel || record.sourceWindowLabel || null,
+        sourceSectionText: record.sourceSectionText || null, sourceSurface: record.sourceSurface || record.source || null,
+        sourceText, source: record.source || null, identityMatch: record.identityMatch ?? null, groupMatch: record.groupMatch ?? null
+      });
+    }
+    const surfaceTexts = surfaces.flatMap((surface) => [
+      ...(surface.relevantVisibleText || []), ...(surface.headings || []),
+      ...(surface.sectionContexts || []).map((context) => context.text || ''),
+      (surface.relevantVisibleText || []).join(' ')
+    ]);
+    for (const text of surfaceTexts) {
+      if (!/posted to|actions for this post by|received\s+\d+.*on\s+(?:her|his|their)\s+comment|comment\s+by|reaction\s+by/i.test(text)) continue;
+      const parsed = parsedActivityDate(text, currentIso);
+      if (!parsed) continue;
+      const activityType = /comment/i.test(text) ? 'COMMENT' : /reaction/i.test(text) ? 'REACTION' : 'POST';
+      if (positiveEvidence.some((item) => activityTypeForEvidence(item) === activityType)) addItem({ activityType, evidenceType: 'DATED_RENDERED_ACTIVITY', activityAt: parsed.date, datePrecision: parsed.precision, dateParserRule: parsed.rule, approximate: parsed.approximate, scopeWindowDays: null, sourceText: text, source: 'Facebook rendered member activity surface' });
+    }
+    for (const surface of surfaces) {
+      const parsedCandidates = [...new Map((surface.activityDateCandidates || []).map((text) => {
+        const parsed = parsedActivityDate(text, currentIso); return parsed ? [parsed.date, { ...parsed, text }] : [null, null];
+      }).filter(([date]) => date)).values()];
+      if (parsedCandidates.length !== 1) continue;
+      const type = /comment/i.test(`${surface.activityViewType || ''} ${surface.label || ''}`) ? 'COMMENT' : /post/i.test(`${surface.activityViewType || ''} ${surface.label || ''}`) ? 'POST' : null;
+      if (!type || !positiveEvidence.some((item) => activityTypeForEvidence(item) === type)) continue;
+      const parsed = parsedCandidates[0];
+      addItem({ activityType: type, evidenceType: 'SINGLE_DATED_MEMBER_SURFACE_ITEM', activityAt: parsed.date, datePrecision: parsed.precision, dateParserRule: parsed.rule, approximate: parsed.approximate, scopeWindowDays: null, sourceText: parsed.text, source: surface.label || 'Facebook rendered member activity surface' });
+    }
+    const considered = items.map((item) => {
+      if (item.identityMatch === false || item.groupMatch === false) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', recencyReason: 'Positive evidence did not retain a trusted same-member and same-group context' };
+      if (Number.isFinite(item.scopeWindowDays) && item.scopeWindowDays <= policyDays) return { ...item, recency: 'RECENT', recencyEvidenceBasis: 'SOURCE_WINDOW', sourceWindowDays: item.scopeWindowDays, recencyReason: `Facebook explicitly scoped this positive activity to the last ${item.scopeWindowDays} days` };
+      if (Number.isFinite(item.scopeWindowDays) && item.scopeWindowDays > policyDays && !item.activityAt) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', sourceWindowDays: item.scopeWindowDays, recencyReason: `The explicit ${item.scopeWindowDays}-day source window is broader than the ${policyDays}-day inactivity policy` };
+      if (!item.activityAt) return { ...item, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', recencyReason: 'Positive activity had no interpretable date or explicit recent scope' };
+      const daysAgo = calendarDayDistance(item.activityAt, currentIso);
+      if (item.approximate && Math.abs(daysAgo - policyDays) <= 31) return { ...item, daysAgo, recency: 'UNRESOLVED', recencyEvidenceBasis: 'UNRESOLVED', recencyReason: 'Approximate activity date could straddle the policy cutoff' };
+      return { ...item, daysAgo, recency: item.activityAt >= cutoffDate ? 'RECENT' : 'STALE', recencyEvidenceBasis: 'ITEM_DATE', recencyReason: item.activityAt >= cutoffDate ? 'Activity date is on or after the inclusive cutoff' : 'Activity date is before the cutoff' };
+    });
+    const dated = considered.filter((item) => item.activityAt);
+    const mostRecent = dated.sort((a, b) => String(b.activityAt).localeCompare(String(a.activityAt)))[0] || null;
+    return {
+      recencyPolicyDays: policyDays, cutoffDate,
+      recentActivityFound: considered.some((item) => item.recency === 'RECENT'),
+      mostRecentActivityAt: mostRecent?.activityAt || null,
+      mostRecentActivityType: mostRecent?.activityType || null,
+      daysSinceMostRecentActivity: mostRecent?.daysAgo ?? null,
+      staleActivityFound: considered.some((item) => item.recency === 'STALE'),
+      staleActivityCount: considered.filter((item) => item.recency === 'STALE').length,
+      undatedPositiveActivityFound: considered.some((item) => item.recency === 'UNRESOLVED'),
+      recentActivityEvidence: considered.filter((item) => item.recency === 'RECENT').map(({ key: _key, ...item }) => item),
+      activityItemsConsidered: considered.map(({ key: _key, ...item }) => item)
+    };
+  }
+
   function inactivityAssessment(surfaces = [], options = {}) {
-    const positiveEvidence = options.positiveEvidence || [];
+    const inputPositiveEvidence = options.positiveEvidence || [];
+    const configuredPolicyDays = Number(options.inactivityRecencyDays);
+    const policyDays = Number.isInteger(configuredPolicyDays) && configuredPolicyDays >= 1 && configuredPolicyDays <= 3650 ? configuredPolicyDays : 180;
+    const currentIso = shiftCalendarMonths(options.now || new Date(), 0);
     const logicalSurfaces = root.facebookRules?.dedupeLogicalSurfaces ? root.facebookRules.dedupeLogicalSurfaces(surfaces) : surfaces;
+    const positiveEvidence = normalizePositiveEvidenceScopes(inputPositiveEvidence, logicalSurfaces);
     const attempts = options.surfaceAttempts || logicalSurfaces.map((surface) => ({ route: surface.route, status: surface.loadStatus || 'success' }));
     const successful = logicalSurfaces.filter((surface) => (surface.loadStatus || 'success') === 'success');
     const trustedSuccessful = successful.filter((surface) => surface.identityMatch !== false && surface.groupMatch !== false);
@@ -207,8 +436,12 @@
     const paginationObserved = successful.some((surface) => surface.paginationObserved);
     const timedOut = successful.some((surface) => surface.domStability?.reason === 'stability_timeout') || attempts.some((item) => item.status === 'timeout');
     const clearlyPartialOrAmbiguous = successful.some((surface) => surface.ambiguityPenalty === true || ['partial', 'ambiguous'].includes(surface.scope?.scope));
+    const materiallyIncomplete = successful.some((surface) => surface.ambiguityPenalty === true);
 
-    if (positiveEvidence.length) add('POSITIVE_EVIDENCE_OVERRIDES_NEGATIVE', 0, 'Accepted positive activity evidence overrides every negative signal');
+    const recency = recencyAssessmentForEvidence(positiveEvidence, logicalSurfaces, options, currentIso, policyDays);
+    if (recency.recentActivityFound) add('RECENT_POSITIVE_EVIDENCE_OVERRIDES_NEGATIVE', 0, 'Accepted activity within the configured recency window overrides every negative signal');
+    else if (recency.staleActivityFound) add('STALE_ACTIVITY_OUTSIDE_POLICY_WINDOW', 0, 'Historical participation was found, but it predates the configured activity cutoff');
+    if (recency.undatedPositiveActivityFound) add('UNDATED_ACTIVITY_RECENCY_UNKNOWN', 0, 'Accepted authored activity lacked an interpretable date or explicit recent scope');
     if (participation && explicitWindowDays === 30 && zeroPosts && zeroComments) add('LAST_30_DAYS_ZERO_POSTS_COMMENTS', 30, 'Facebook explicitly showed 0 posts and 0 comments for the last 30 days');
     else if (participation && zeroPosts && zeroComments) add('OTHER_EXPLICIT_WINDOW_ZERO_POSTS_COMMENTS', 0, `Facebook showed 0 posts and 0 comments for an explicit ${explicitWindowDays || 'unknown'}-day window, which does not satisfy the required 30-day summary`);
     if (groupPostsSurface && !acceptedTypes.has('AUTHORED_GROUP_POST')) add('GROUP_POSTS_SURFACE_NO_AUTHORED_POST_FOUND', 20, 'Group Posts surface rendered without accepted member-authored post evidence');
@@ -221,6 +454,7 @@
     if (identityUncertain) add('IDENTITY_MATCH_UNCERTAIN', -20, 'At least one inspected surface did not reliably match the member identity');
     if (groupUncertain) add('GROUP_MATCH_UNCERTAIN', -20, 'At least one inspected surface did not reliably match the group identity');
     if (clearlyPartialOrAmbiguous) add('SURFACE_SEMANTICS_AMBIGUOUS', -15, 'A relied-upon surface was clearly partial or semantically ambiguous');
+    if (materiallyIncomplete) reasonCodes.push('SURFACE_MATERIALLY_INCOMPLETE');
     if (paginationObserved) add('PAGINATION_NOT_EXHAUSTED', -15, 'Pagination or hidden-result coverage was detected and not exhausted');
     if (timedOut) add('INSPECTION_TIMEOUT', -10, 'DOM inspection timed out');
 
@@ -231,13 +465,23 @@
       explicitWindowDays,
       zeroPostsObserved: zeroPosts,
       zeroCommentsObserved: zeroComments,
-      noContradictoryPositiveEvidence: positiveEvidence.length === 0,
+      noContradictoryPositiveEvidence: !recency.recentActivityFound && !recency.undatedPositiveActivityFound,
       additionalMemberSurfaceInspected: independentAdditional >= 1
     };
     const minimumCoverageMet = Object.entries(minimumCoverage).filter(([key]) => key !== 'explicitWindowDays').every(([, value]) => value === true);
     const materialError = Boolean(options.materialError);
-    const classification = positiveEvidence.length ? 'ACTIVE' : materialError ? 'ERROR' : score >= 70 && minimumCoverageMet ? 'INACTIVE_CANDIDATE' : 'UNKNOWN';
-    const confidence = classification === 'ACTIVE' ? 'EXPLICIT_POSITIVE' : score >= 85 && minimumCoverageMet ? 'HIGH' : score >= 70 && minimumCoverageMet ? 'MODERATE' : score >= 40 ? 'LOW' : 'INSUFFICIENT';
+    const unsafeBoundControl = (options.activityControlInteractions || []).some((item) => item.contextBound === true && item.safeToClick === false && ['POSTS', 'COMMENTS'].includes(item.activityType));
+    const technicalCoverageSound = !materialError && !failedAttempts.length && !identityUncertain && !groupUncertain && !paginationObserved && !timedOut && !unsafeBoundControl && !materiallyIncomplete;
+    const evidenceBaseForNoRecentActivity = (participation && zeroPosts && zeroComments) || recency.staleActivityFound || independentAdditional >= 2;
+    const inspectionSufficientForRecencyDecision = Boolean(canonical && independentAdditional >= 1 && evidenceBaseForNoRecentActivity && technicalCoverageSound && !recency.undatedPositiveActivityFound);
+    if (inspectionSufficientForRecencyDecision) reasonCodes.push('RECENCY_INSPECTION_SUFFICIENT');
+    else reasonCodes.push('RECENCY_INSPECTION_INSUFFICIENT');
+    const classification = recency.recentActivityFound ? 'ACTIVE' : materialError ? 'ERROR' : inspectionSufficientForRecencyDecision ? 'INACTIVE_CANDIDATE' : 'UNKNOWN';
+    const confidence = classification === 'ACTIVE'
+      ? (recency.activityItemsConsidered.some((item) => item.recency === 'RECENT' && (item.scopeWindowDays || item.datePrecision === 'exact' || item.datePrecision === 'relative_exact')) ? 'HIGH' : 'MEDIUM')
+      : classification === 'INACTIVE_CANDIDATE'
+        ? (!clearlyPartialOrAmbiguous && independentAdditional >= 2 ? 'HIGH' : independentAdditional >= 2 || (participation && zeroPosts && zeroComments) ? 'MEDIUM' : 'LOW')
+        : 'LOW';
     const coverage = {
       memberSummary: { observed: Boolean(participation), explicitWindowDays: minimumCoverage.explicitWindowDays, posts: zeroPosts ? 0 : null, comments: zeroComments ? 0 : null },
       groupPostsSurface: { attempted: attempts.some((item) => /posts?/i.test(`${item.activityType || ''} ${item.route || ''}`)), observed: Boolean(groupPostsSurface), memberIdentityConfirmed: groupPostsSurface?.identityMatch === true, groupConfirmed: groupPostsSurface?.groupMatch === true, authoredPostsFound: acceptedTypes.has('AUTHORED_GROUP_POST'), emptyStateObserved: Boolean(groupPostsSurface?.emptyStateText), paginationObserved: Boolean(groupPostsSurface?.paginationObserved), scopeKnown: groupPostsSurface?.scope?.scope === 'group_wide_lifetime', semanticsStatus: groupPostsSurface?.semantics?.status || 'UNKNOWN', logicalSurfaceIdentity: groupPostsSurface ? root.facebookRules?.logicalSurfaceIdentity?.(groupPostsSurface) || null : null },
@@ -252,15 +496,43 @@
     };
     const evidence = participation && zeroPosts && zeroComments ? [{
       type: 'RECENT_PARTICIPATION_ZERO', confidence: 'explicit_window_only', windowDays: minimumCoverage.explicitWindowDays,
-      description: `Facebook's Participation Last ${minimumCoverage.explicitWindowDays} days summary showed 0 posts and 0 comments; this does not establish lifetime inactivity`,
+      description: `Facebook's Participation Last ${minimumCoverage.explicitWindowDays} days summary showed 0 posts and 0 comments; this is evidence about that window, not lifetime inactivity`,
       source: participation.label || 'Member Summary'
     }] : [];
+    for (const item of recency.activityItemsConsidered) {
+      const prefix = item.recency === 'RECENT' ? 'RECENT_GROUP_' : item.recency === 'STALE' ? 'STALE_GROUP_' : 'UNDATED_GROUP_';
+      evidence.push({
+        type: `${prefix}${item.activityType}`, confidence: item.recency === 'UNRESOLVED' ? 'ambiguous_recency' : 'explicit_recency',
+        activityAt: item.activityAt, daysAgo: item.daysAgo ?? null, recencyPolicyDays: policyDays,
+        recencyEvidenceBasis: item.recencyEvidenceBasis, sourceWindowDays: item.sourceWindowDays ?? null,
+        sourceWindowLabel: item.sourceWindowLabel || null, activityType: item.activityType,
+        value: item.activityValue ?? null, sourceSurface: item.sourceSurface || item.source || null,
+        originalEvidenceType: item.originalEvidenceType || item.evidenceType || null,
+        description: item.recency === 'RECENT' ? `${item.activityType} activity was within the last ${policyDays} days`
+          : item.recency === 'STALE' ? `${item.activityType} activity was last dated ${item.daysAgo} days ago, outside the ${policyDays}-day window`
+            : `${item.activityType} activity was observed but its date could not establish recency`,
+        source: item.source || 'Facebook rendered member activity surface'
+      });
+    }
+    const recencyAssessment = {
+      ...recency, inspectionSufficientForRecencyDecision, confidence, classification,
+      unresolvedCoverageProblems: [
+        ...(failedAttempts.length ? ['SURFACE_LOAD_FAILURE'] : []), ...(identityUncertain ? ['IDENTITY_MATCH_UNCERTAIN'] : []),
+        ...(groupUncertain ? ['GROUP_MATCH_UNCERTAIN'] : []), ...(paginationObserved ? ['PAGINATION_NOT_EXHAUSTED'] : []),
+        ...(timedOut ? ['INSPECTION_TIMEOUT'] : []), ...(unsafeBoundControl ? ['ACTIVITY_CONTROL_UNSAFE_OR_AMBIGUOUS'] : []),
+        ...(materiallyIncomplete ? ['SURFACE_MATERIALLY_INCOMPLETE'] : []),
+        ...(recency.undatedPositiveActivityFound ? ['UNDATED_ACTIVITY_RECENCY_UNKNOWN'] : [])
+      ]
+    };
+    const recentSourceWindow = recency.recentActivityEvidence.find((item) => item.recencyEvidenceBasis === 'SOURCE_WINDOW');
     const reason = classification === 'INACTIVE_CANDIDATE'
-      ? `No posts or comments shown in Facebook's Last ${minimumCoverage.explicitWindowDays} days participation summary; no authored activity found on additional inspected surfaces.`
-      : classification === 'ACTIVE' ? 'Accepted member-specific positive activity evidence was found'
+      ? `No meaningful group participation was detected within the configured ${policyDays}-day inactivity window; this is not a lifetime-inactivity claim.${recency.mostRecentActivityAt ? ` Last detected participation was ${recency.daysSinceMostRecentActivity} days ago.` : ''}`
+      : classification === 'ACTIVE' ? recentSourceWindow
+        ? `Recent activity was confirmed within Facebook's ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`} participation summary`
+        : `Trustworthy member-specific participation was found within the configured ${policyDays}-day window`
         : materialError ? 'Inspection failed materially'
-          : `Available negative evidence scored ${score}/100${minimumCoverageMet ? '' : ' but minimum coverage was not met'}; no lifetime-inactivity claim is made.`;
-    return { schemaVersion: 2, positiveEvidenceFound: positiveEvidence.length > 0, coverage, coverageScore: score, inactivityScore: score, scoreComponents: components, confidence, reasonCodes, minimumCoverage, minimumCoverageMet, classification, reason, evidence };
+          : `The inspection could not reliably determine whether meaningful participation occurred within the configured ${policyDays}-day window.`;
+    return { schemaVersion: 4, positiveEvidenceFound: positiveEvidence.length > 0, normalizedPositiveEvidence: positiveEvidence, recentPositiveEvidenceFound: recency.recentActivityFound, coverage, coverageScore: score, confidenceScore: score, inactivityScore: score, scoreComponents: components, confidence, reasonCodes, minimumCoverage, minimumCoverageMet, classification, reason, evidence, recencyAssessment };
   }
 
   function manualDecisionConflict(classification, manualDecision) {
@@ -280,16 +552,30 @@
     let potentialScore = Number(assessment.inactivityScore || 0) + (missingComments ? 15 : 0) + (missingPosts ? 20 : 0);
     if (observedIndependent < 2 && possibleIndependent >= 2 && !assessment.reasonCodes?.includes('MULTIPLE_SURFACES_AGREE')) potentialScore += 10;
     potentialScore = Math.min(100, potentialScore);
-    const missingMaterialCoverage = missingActivityTypes.length > 0 && (potentialScore >= 70 || assessment.minimumCoverageMet !== true);
-    const technicalAmbiguity = coverage.paginationObserved || coverage.timedOut || assessment.reasonCodes?.includes('SURFACE_LOAD_FAILURE');
-    const needed = Boolean(missingMaterialCoverage || technicalAmbiguity);
+    const missingMaterialCoverage = missingActivityTypes.length > 0 && assessment.recencyAssessment?.inspectionSufficientForRecencyDecision !== true;
+    const technicalAmbiguity = coverage.paginationObserved || coverage.timedOut || assessment.reasonCodes?.includes('SURFACE_LOAD_FAILURE') || assessment.recencyAssessment?.undatedPositiveActivityFound;
+    const needed = Boolean(missingMaterialCoverage || technicalAmbiguity || assessment.recencyAssessment?.inspectionSufficientForRecencyDecision !== true);
     return {
       needed, missingActivityTypes, potentialScore,
       reason: needed
         ? missingMaterialCoverage ? `Live ${missingActivityTypes.join(' and ')} coverage could materially change the stored UNKNOWN assessment` : 'Stored assessment contains loading, timeout, or pagination ambiguity'
-        : 'Stored coverage is sufficient for reassessment and missing activity controls cannot reach the candidate threshold'
+        : 'Stored coverage is sufficient for a recency-policy decision'
     };
   }
 
-  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, membershipAgeMonths, shiftCalendarMonths };
+  function reassessmentTotals(records = []) {
+    return records.reduce((totals, record) => {
+      if (record.activityInspected === true) {
+        totals.eligibleInspected += 1;
+        if (record.classification === 'ACTIVE') totals.active += 1;
+        else if (record.classification === 'INACTIVE_CANDIDATE') totals.inactiveCandidates += 1;
+        else if (record.classification === 'UNKNOWN') totals.unknown += 1;
+        else if (record.classification === 'ERROR') totals.errors += 1;
+      }
+      if (record.activityReconState === 'AWAITING_ACTIVITY_RECON') totals.awaitingActivityRecon += 1;
+      return totals;
+    }, { active: 0, inactiveCandidates: 0, unknown: 0, errors: 0, eligibleInspected: 0, awaitingActivityRecon: 0 });
+  }
+
+  root.classifier = { classify, evaluateEligibility, eligibleDate, inactivityAssessment, manualDecisionConflict, reassessmentNeedsFacebook, reassessmentTotals, normalizePositiveEvidenceScopes, isPositiveActivityEvidence, isPrimaryPositiveActivityEvidence, membershipAgeMonths, shiftCalendarMonths, shiftCalendarDays, calendarDayDistance, parsedActivityDate };
 })();

@@ -9,6 +9,8 @@
   let reviewItems = [];
   let reviewAllItems = [];
   let reviewFilter = 'INACTIVE_CANDIDATE';
+  let reviewDetailFilter = 'ALL';
+  let reviewSort = 'LONGEST_INACTIVE';
 
   function element(tag, options = {}, children = []) {
     const node = document.createElement(tag);
@@ -46,6 +48,7 @@
       item.membershipAgeMonthsApprox === (member.membershipAgeMonthsApprox ?? null) &&
       item.groupRoleEvaluated === (member.groupRole || null) &&
       item.activityEvidenceFingerprint === JSON.stringify(member.activity || {}) &&
+      (!item.activityInspected || item.inactivityRecencyDays === settings.inactivityRecencyDays) &&
       item.eligibilityEvaluationDate === root.classifier.shiftCalendarMonths(new Date(), 0));
   }
 
@@ -357,7 +360,28 @@
       const filterButton = button(`${label} (${count})`, () => { reviewFilter = key; reviewIndex = 0; applyReviewFilter(); renderReviewCard(); }, key === reviewFilter ? 'fbga-filter-active' : 'fbga-subtle');
       filters.append(filterButton);
     }
-    content.append(filters);
+    const selectControls = element('div', { className: 'fbga-review-filters' });
+    const detailSelect = element('select', { title: 'Review detail filter' });
+    for (const [value, label] of [
+      ['ALL', 'All matching records'], ['INACTIVE_GT_180', 'Inactive >180 days'], ['INACTIVE_GT_270', 'Inactive >270 days'],
+      ['INACTIVE_GT_365', 'Inactive >365 days'], ['NO_ACTIVITY_EVER_OBSERVED', 'No activity ever observed'],
+      ['STALE_ACTIVITY', 'Stale activity observed'], ['NO_ACTIVITY_OBSERVED', 'No activity observed'],
+      ['CONFIDENCE_HIGH', 'Confidence: High'], ['CONFIDENCE_MEDIUM', 'Confidence: Medium'], ['CONFIDENCE_LOW', 'Confidence: Low'],
+      ['MEMBERSHIP_GT_12', 'Membership >12 months'], ['MEMBERSHIP_GT_24', 'Membership >24 months']
+    ]) {
+      const option = element('option', { text: label }); option.value = value; option.selected = reviewDetailFilter === value; detailSelect.append(option);
+    }
+    detailSelect.addEventListener('change', () => { reviewDetailFilter = detailSelect.value; reviewIndex = 0; applyReviewFilter(); renderReviewCard(); });
+    const sortSelect = element('select', { title: 'Review sort order' });
+    for (const [value, label] of [
+      ['LONGEST_INACTIVE', 'Longest inactive first'], ['SHORTEST_INACTIVE', 'Shortest inactive first'],
+      ['OLDEST_MEMBER', 'Oldest member first'], ['HIGHEST_CONFIDENCE', 'Highest confidence'], ['ALPHABETICAL', 'Alphabetical']
+    ]) {
+      const option = element('option', { text: label }); option.value = value; option.selected = reviewSort === value; sortSelect.append(option);
+    }
+    sortSelect.addEventListener('change', () => { reviewSort = sortSelect.value; reviewIndex = 0; applyReviewFilter(); renderReviewCard(); });
+    selectControls.append(detailSelect, sortSelect);
+    content.append(filters, selectControls);
     const item = reviewItems[reviewIndex];
     if (!item) {
       content.append(element('p', { text: `No records in ${filterLabels[reviewFilter]}.` }));
@@ -366,6 +390,8 @@
     const { member, classification, decision } = item;
     const activity = member.activity || {};
     const assessment = classification.inactivityAssessment || member.activityRecon?.inactivityAssessment || {};
+    const recency = classification.recencyAssessment || assessment.recencyAssessment || {};
+    const recentSourceWindow = (recency.recentActivityEvidence || recency.activityItemsConsidered || []).find((item) => item.recency === 'RECENT' && item.recencyEvidenceBasis === 'SOURCE_WINDOW');
     const coverage = assessment.coverage || {};
     const surfaces = coverage.surfacesSuccessfullyLoaded || member.activityRecon?.surfacesObserved?.map((surface) => surface.route) || [];
     const windowDays = coverage.memberSummary?.explicitWindowDays;
@@ -388,9 +414,14 @@
       labelledValue('Comments', activity.comments),
       labelledValue('Reactions', activity.reactions),
       labelledValue('Classification', classification.classification),
-      labelledValue('Inactivity score', Number.isFinite(classification.inactivityScore) ? `${classification.inactivityScore}/100 (not a removal probability)` : null),
+      labelledValue('Inactivity window', `${recency.recencyPolicyDays || classification.inactivityRecencyDays || 180} days`),
+      labelledValue('Last detected participation', recency.mostRecentActivityAt ? `${recency.mostRecentActivityType || 'Activity'} on ${recency.mostRecentActivityAt}` : recentSourceWindow ? `Confirmed within ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`}` : 'No dated activity observed'),
+      labelledValue('Days since detected participation', Number.isFinite(recency.daysSinceMostRecentActivity) ? `${recency.daysSinceMostRecentActivity} days` : null),
+      labelledValue('Historical activity', recency.staleActivityFound ? `${recency.staleActivityCount} stale activity item(s) observed` : 'No stale activity observed'),
+      labelledValue('Recent activity', recentSourceWindow ? `Recent activity confirmed within Facebook's ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`} participation summary.` : recency.recentActivityFound ? 'Trustworthy recent activity found from an item date.' : classification.classification === 'UNKNOWN' ? 'Recency could not be determined reliably' : 'No meaningful participation detected inside the configured window'),
+      labelledValue('Coverage score', Number.isFinite(classification.inactivityScore) ? `${classification.inactivityScore}/100 (confidence aid, not a removal probability)` : null),
       labelledValue('Confidence', classification.inactivityConfidence || assessment.confidence),
-      labelledValue('Known window', Number.isFinite(windowDays) ? `Facebook Participation Last ${windowDays} days` : 'No explicit time window captured'),
+      labelledValue('Known window', Number.isFinite(windowDays) ? `Facebook Participation Last ${windowDays} days` : recentSourceWindow ? `Facebook ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`}` : 'No explicit time window captured'),
       labelledValue('Surfaces inspected', surfaces.length ? surfaces.join(', ') : 'None recorded'),
       labelledValue('Inspected', classification.inspectedAt || member.activityRecon?.completedAt),
       labelledValue('Manual decision', decision?.decision || 'UNDECIDED'),
@@ -420,6 +451,34 @@
   function applyReviewFilter() {
     reviewItems = reviewAllItems.filter((item) => reviewFilter === 'KEEP' || reviewFilter === 'WOULD_REMOVE'
       ? item.decision?.decision === reviewFilter : item.classification.classification === reviewFilter);
+    reviewItems = reviewItems.filter((item) => {
+      const assessment = item.classification.inactivityAssessment || item.member.activityRecon?.inactivityAssessment || {};
+      const recency = item.classification.recencyAssessment || assessment.recencyAssessment || {};
+      const age = Number(item.classification.membershipAgeMonths ?? item.classification.membershipAgeMonthsApprox);
+      const inactiveDays = Number.isFinite(recency.daysSinceMostRecentActivity) ? recency.daysSinceMostRecentActivity : Infinity;
+      if (reviewDetailFilter === 'INACTIVE_GT_180') return inactiveDays > 180;
+      if (reviewDetailFilter === 'INACTIVE_GT_270') return inactiveDays > 270;
+      if (reviewDetailFilter === 'INACTIVE_GT_365') return inactiveDays > 365;
+      if (reviewDetailFilter === 'STALE_ACTIVITY') return recency.staleActivityFound === true;
+      if (reviewDetailFilter === 'NO_ACTIVITY_EVER_OBSERVED') return assessment.positiveEvidenceFound !== true;
+      if (reviewDetailFilter === 'NO_ACTIVITY_OBSERVED') return !recency.recentActivityFound && !recency.staleActivityFound && !recency.undatedPositiveActivityFound;
+      if (reviewDetailFilter.startsWith('CONFIDENCE_')) return String(item.classification.inactivityConfidence || assessment.confidence).toUpperCase() === reviewDetailFilter.replace('CONFIDENCE_', '');
+      if (reviewDetailFilter === 'MEMBERSHIP_GT_12') return age > 12;
+      if (reviewDetailFilter === 'MEMBERSHIP_GT_24') return age > 24;
+      return true;
+    });
+    const confidenceRank = { HIGH: 3, MEDIUM: 2, LOW: 1 };
+    const recencyFor = (item) => item.classification.recencyAssessment || item.classification.inactivityAssessment?.recencyAssessment || item.member.activityRecon?.inactivityAssessment?.recencyAssessment || {};
+    reviewItems.sort((a, b) => {
+      const aRecency = recencyFor(a); const bRecency = recencyFor(b);
+      const aDays = Number.isFinite(aRecency.daysSinceMostRecentActivity) ? aRecency.daysSinceMostRecentActivity : Infinity;
+      const bDays = Number.isFinite(bRecency.daysSinceMostRecentActivity) ? bRecency.daysSinceMostRecentActivity : Infinity;
+      if (reviewSort === 'LONGEST_INACTIVE') return (aDays === bDays ? 0 : bDays > aDays ? 1 : -1) || a.member.displayName.localeCompare(b.member.displayName);
+      if (reviewSort === 'SHORTEST_INACTIVE') return (aDays === bDays ? 0 : aDays > bDays ? 1 : -1) || a.member.displayName.localeCompare(b.member.displayName);
+      if (reviewSort === 'OLDEST_MEMBER') return Number(b.classification.membershipAgeMonths || b.classification.membershipAgeMonthsApprox || 0) - Number(a.classification.membershipAgeMonths || a.classification.membershipAgeMonthsApprox || 0);
+      if (reviewSort === 'HIGHEST_CONFIDENCE') return (confidenceRank[b.classification.inactivityConfidence || b.classification.inactivityAssessment?.confidence] || 0) - (confidenceRank[a.classification.inactivityConfidence || a.classification.inactivityAssessment?.confidence] || 0);
+      return a.member.displayName.localeCompare(b.member.displayName);
+    });
   }
 
   async function loadReviewItems() {
@@ -436,6 +495,8 @@
 
   async function showReview() {
     reviewFilter = 'INACTIVE_CANDIDATE';
+    reviewDetailFilter = 'ALL';
+    reviewSort = 'LONGEST_INACTIVE';
     reviewIndex = 0;
     modal('Activity assessment review — DRY RUN');
     await loadReviewItems();
@@ -483,9 +544,9 @@
     const resumeButton = button('Resume', () => root.activityRecon.resume(), 'fbga-subtle'); resumeButton.setAttribute('data-recon-action', 'resume');
     const openButton = button('Open Current Member', () => root.activityRecon.openCurrent(), 'fbga-subtle');
     const skipButton = button('Skip Current', () => root.activityRecon.skipCurrent(), 'fbga-subtle');
-    const reassessButton = button('Reassess Existing Unknowns', async () => {
+    const reassessButton = button('Reassess Stored Results', async () => {
       const result = await root.activityRecon.reassessExistingUnknowns();
-      setStatus(`Reassessed ${result.examined}: ${result.inactiveCandidates} candidates; ${result.queuedForFacebookRevisit} queued for deeper inspection.`);
+      setStatus(`Reassessed ${result.examined}: ${result.active} active, ${result.inactiveCandidates} candidates; ${result.queuedForFacebookRevisit} queued for deeper inspection.`);
     }, 'fbga-subtle');
     reconActions.append(inspectButton, queueButton, reconPauseButton, resumeButton, openButton, skipButton, reassessButton, button('Diagnostics', showDiagnostics, 'fbga-subtle'));
     reconSection.append(
@@ -564,6 +625,8 @@
     reviewItems = [];
     reviewAllItems = [];
     reviewFilter = 'INACTIVE_CANDIDATE';
+    reviewDetailFilter = 'ALL';
+    reviewSort = 'LONGEST_INACTIVE';
     setStatus('Audit data cleared. Ready for a fresh discovery run.');
   }
   root.ui = { mount, mountInspection, toggle, update, updateInspection, setStatus, simulateRemovalDecision, resetLocalState };

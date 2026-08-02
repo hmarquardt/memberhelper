@@ -8,7 +8,7 @@
 
 This is a local, unpacked Chrome Manifest V3 extension for human-assisted reconnaissance on Facebook Group member-management pages. The member list supplies discovery, role, and join-age eligibility; one reusable secondary tab traverses observed group-scoped member surfaces and reports what Facebook actually exposes.
 
-Its operational purpose is to discover group members, enforce a strict six-calendar-month eligibility gate, inspect group-specific participation conservatively, classify eligible members as `ACTIVE`, `INACTIVE_CANDIDATE`, `UNKNOWN`, or `ERROR`, and support a human moderation review. It does not currently remove or ban members.
+Its operational purpose is to discover group members, enforce a strict six-calendar-month eligibility gate, inspect group-specific participation against a configurable recency policy, classify eligible members as `ACTIVE`, `INACTIVE_CANDIDATE`, `UNKNOWN`, or `ERROR`, and support a human moderation review. It does not currently remove or ban members.
 
 It does not ask for, retain, or export Facebook credentials, cookies, access tokens, session tokens, authorization headers, full response bodies, request variables, or private messages. It has no backend, remote code, analytics, NPM packages, build step, or cloud storage.
 
@@ -22,7 +22,7 @@ The safety model is an implementation constraint, not a UI toggle:
 - No destructive Facebook UI automation and no member removal, ban, mute, suspension, messaging, promotion, or role-change implementation.
 - The only automated Facebook control activation is a uniquely validated, read-only Posts or Comments control inside the inspected member's activity summary. It must pass identity, group, semantic-context, uniqueness, and denylist checks.
 - One reusable secondary inspection tab; activity-inspection concurrency is always exactly 1.
-- Ambiguous, partial, paginated, mismatched, or failed surfaces remain conservative. Missing evidence is never silently converted to zero.
+- Ambiguous, paginated, mismatched, or failed surfaces remain conservative. `INACTIVE_CANDIDATE` means no meaningful participation was detected inside the configured window; it never means “never participated.”
 - `/contributions/` is treated as an observed surface with unknown completeness, not as proof of all participation.
 
 ## Installation
@@ -48,14 +48,14 @@ After editing extension files, return to `chrome://extensions`, click the extens
 7. Click **Start / Resume Scan** to build the eligible activity-recon queue. The member list is not treated as an activity source.
 8. Check the eligibility totals. Members without an exact date or safely decisive relative age are `JOIN_DATE_UNKNOWN`; members at or inside six calendar months are `GRACE_PERIOD`.
 9. Leave the Members page open as the control console and run **Inspect Next Eligible** or **Start Recon Queue**. The extension opens or reuses one dedicated inspection tab; it does not require the selected row to remain rendered.
-10. Stage 1 loads `/groups/<group>/user/<member>/` and stops immediately on accepted positive group activity.
-11. Only when Stage 1 finds no positive evidence, Stage 2 inspects safe Posts, Comments, Contributions, and other observed same-member activity surfaces and records their limits.
+10. Stage 1 loads `/groups/<group>/user/<member>/` and stops immediately when accepted group activity is dated inside the configured inactivity window or appears in an explicit recent summary window.
+11. Otherwise, Stage 2 inspects safe Posts, Comments, Contributions, and other observed same-member activity surfaces, dates historical activity where possible, and determines whether the recency decision is technically reliable.
 12. Open **Review Candidates**. Review `INACTIVE_CANDIDATE` records and store a local **KEEP**, **WOULD REMOVE**, or **UNDECIDED** decision.
 13. Click **Export JSON** to download a local results file for downstream review or analysis.
 
 **WOULD REMOVE** is simulation only. It writes a manual decision to extension-owned IndexedDB and never opens, clicks, or submits a Facebook removal workflow.
 
-The settings page is available from the extension details page or from **Diagnostics → Settings**. Defaults are six calendar months, a 3000 ms major-navigation delay, a recon batch size of 1, and **Background when possible** inspection-tab behavior. Batch size can be 1, 5, 10, 25, 50, 100, or **All eligible**. Choose **Keep visible** only if Chrome throttles background Facebook rendering during field tests.
+The settings page is available from the extension details page or from **Diagnostics → Settings**. Defaults are six calendar months of membership, a 180-day inactivity window, a 3000 ms major-navigation delay, a recon batch size of 1, and **Background when possible** inspection-tab behavior. Batch size can be 1, 5, 10, 25, 50, 100, or **All eligible**. Choose **Keep visible** only if Chrome throttles background Facebook rendering during field tests.
 
 ## How discovery works
 
@@ -92,21 +92,21 @@ The member list does not supply activity evidence. Eligible members receive `AWA
 
 Member and classification records retain `joinDate`, `joinDateRaw`, `joinDateSource`, `joinDatePrecision`, `joinParserRule`, `membershipAgeMonthsApprox`, `minimumMembershipMonths`, `eligibleDate`, `membershipAgeMonths`, `eligibleForActivityReview`, `eligibilityReason`, and evaluation timestamps. “Joined about 7 months ago” safely passes a six-month threshold; “Joined about 6 months ago” and “Joined about 5 months ago” remain protected.
 
-## Activity semantics
+## Activity semantics and recency policy
 
 Classification is group-specific only to the extent that the member-management record currently rendered by Facebook is group-specific.
 
 - `EXEMPT`: an administrator/moderator role is visibly detected; join-date and activity gates stop.
 - `JOIN_DATE_UNKNOWN`: Facebook did not expose recognizable join evidence, or the text is unresolved/malformed; activity is not inspected.
 - `GRACE_PERIOD`: an exact join date is equal to/later than the calendar cutoff, or a relative age does not strictly exceed the month threshold; activity is not inspected.
-- `ACTIVE`: after passing the age gate, an explicitly member-scoped activity summary on the group-scoped inspection surface renders a posts, comments, or reactions count greater than zero. Generic engagement counts on content cards are not enough.
-- `INACTIVE_CANDIDATE`: no accepted positive signal exists, the inactivity score is at least 70, and all minimum coverage requirements are met. The result means the captured evidence is consistent with inactivity; it is not a claim that the member never participated.
-- `UNKNOWN`: the member passed the age gate, but the inactivity score is below 70 or minimum coverage is incomplete. Missing evidence is never treated as zero.
+- `ACTIVE`: trustworthy same-member, same-group participation falls on or after the configured recency cutoff, or Facebook explicitly places positive activity inside a shorter recent window such as Last 30 days.
+- `INACTIVE_CANDIDATE`: the member passed the eligibility gate, inspection was technically sufficient for a recency decision, and no meaningful participation was detected inside the configured inactivity window. Older activity may exist and is retained as moderator context.
+- `UNKNOWN`: recency could not be determined reliably because identity/group scope was uncertain, a necessary surface failed, pagination was unresolved, an activity date was ambiguous/undated, or coverage was otherwise technically insufficient.
 - `ERROR`: the record is malformed or inspection fails.
 
-Every result stores a method and human-readable evidence. A visible zero in only one or two categories is insufficient for inactivity and remains `UNKNOWN`. A member can enter review only when both the current eligibility record and classification explicitly say `eligibleForActivityReview: true`.
+The default `inactivityRecencyDays` is 180; Settings offers 90, 120, 180, 270, and 365 days. This day-based activity policy is separate from the six-calendar-month membership gate. The cutoff is inclusive: on August 1, 2026, a 180-day policy has cutoff February 2, 2026; activity on February 2 is recent/`ACTIVE`, while February 1 is stale. Changing the window preserves all captured evidence and allows stored results to be reassessed.
 
-The classifier is intentionally asymmetric. One trustworthy, same-member, same-group signal can establish `ACTIVE`; absence needs broad, explainable coverage and still does not prove lifetime inactivity. Accepted positive evidence currently includes:
+The classifier is intentionally asymmetric. One trustworthy, same-member, same-group signal can establish `ACTIVE` when its timestamp is inside the policy window or its enclosing Facebook context explicitly supplies a qualifying recent window. Accepted authored evidence currently includes:
 
 - A positive Posts or Comments value in the canonical member summary/recent-activity context.
 - A positive Reactions value only when Facebook clearly presents it as activity performed by the inspected member.
@@ -115,18 +115,22 @@ The classifier is intentionally asymmetric. One trustworthy, same-member, same-g
 - Wording that proves the member authored a comment, such as `<member> received a reaction on their comment`.
 - A direct, member-attributed comment link/control on a same-group activity surface.
 
-Generic engagement received by displayed content, such as `Like: 3 people`, is not member-authored reaction evidence. Likewise, `Participation Last 30 days: 0 Posts / 0 Comments` means only that Facebook explicitly showed zeros for that 30-day window. It says nothing by itself about earlier posts, earlier comments, or reactions.
+Recency uses two valid bases. First, a positive count inside an explicit numeric source window—such as `Participation Last 30 days: 1 Post / 7 Comments`—is recent under any policy of at least 30 days even when individual items have no timestamp. Second, item-level dates are compared with the inclusive cutoff. An explicit source window broader than the policy (for example Last 365 days under a 180-day policy) cannot resolve recency without a more precise item date. Vague labels such as “Recent” or “Activity” are not converted to a numeric scope.
+
+Explicit ISO/numeric/month-name dates, safely inferred month/day labels, `today`, `yesterday`, and relative day/week/month/year phrases are parsed without inventing missing timestamps. A month/day without a year uses the most recent non-future occurrence. Approximate dates near the policy boundary remain unresolved. Accepted activity with no item date and no explicit numeric enclosing scope is stored as `UNDATED_GROUP_ACTIVITY` and normally leaves the result `UNKNOWN`.
+
+Generic engagement received by displayed content, such as `Like: 3 people`, is not member-authored reaction evidence. Likewise, `Participation Last 30 days: 0 Posts / 0 Comments` means only that Facebook explicitly showed zeros for that 30-day window. It is strong recent negative evidence but does not alone cover days 31–180, earlier activity, or reactions. Dated historical participation is stored as `STALE_GROUP_POST`, `STALE_GROUP_COMMENT`, or `STALE_GROUP_REACTION`; it does not protect the member under a shorter current policy.
 
 ## Inactivity scoring
 
 The secondary worker now uses two asymmetric stages:
 
-1. The fast positive pass inspects the canonical group-scoped member profile first. Any accepted positive summary count, matched authored group post, or matched authored comment proves `ACTIVE` and stops traversal immediately.
-2. Only when no positive evidence is found does the worker inspect additional safe same-member surfaces already linked by Facebook. It records scope, explicit windows, load outcomes, pagination, ambiguity, and rejected evidence before calculating an explainable inactivity score.
+1. The fast positive pass inspects the canonical group-scoped member profile first. Trustworthy recent activity proves `ACTIVE` and stops traversal immediately.
+2. Undated or stale authored activity does not short-circuit. The worker inspects additional safe same-member surfaces, records explicit dates/windows, and decides whether the configured recency window was evaluated successfully.
 
 The score is a coverage/confidence aid, **not a removal probability**. Components are: +30 for an explicit `Participation Last 30 days` summary with 0 Posts and 0 Comments; +20 for a rendered Group Posts surface with no accepted authored post; +15 for a rendered member-specific Comments surface with no accepted authored comment; +10 for a rendered Contributions surface with no accepted activity; +10 when multiple independent additional surfaces agree; and +5 when inspection completes without a load failure, pagination, or timeout. Penalties are -25 when any attempted surface failed or timed out, -20 each for uncertain member or group identity, -15 for partial/ambiguous semantics, -15 for unexhausted pagination, and -10 for timeout. Scores are clamped to 0–100.
 
-`INACTIVE_CANDIDATE` requires both a score of at least 70 and all of these minimum conditions: the canonical profile loaded; an explicit Participation time window was captured; that window explicitly showed 0 Posts and 0 Comments; no accepted positive signal exists; and at least one separate member-specific activity surface loaded. Positive evidence always overrides the score. The stored/UI wording says what was observed—for example, no posts/comments in Facebook's last-30-days summary plus no authored evidence on the inspected surfaces—and never rewrites that as “never participated.”
+As of v1.6.0, the score is no longer a hard 70-point classification gate. Classification is policy-first: recent accepted activity → `ACTIVE`; technically sufficient inspection with no activity inside the policy window → `INACTIVE_CANDIDATE`; materially ambiguous/failed recency evaluation → `UNKNOWN`; material worker failure → `ERROR`. A reliable negative decision normally requires the canonical member profile, at least one additional trusted member-specific surface, a meaningful negative basis (an explicit zero recent summary, stale dated activity, or multiple agreeing activity surfaces), and no unresolved identity/group, load, pagination, timeout, unsafe-control, or undated-positive problem. The old minimum-coverage fields and score remain stored for diagnostics and comparison.
 
 ## Secondary inspection tab and route reconnaissance
 
@@ -136,17 +140,19 @@ The secondary tab displays a compact **MEMBER ACTIVITY RECON** panel with the bo
 
 On every surface, the worker waits for DOM quiet, records headings, activity-related controls/tabs/links, ARIA labels, visible structured activity lines, empty wording, pagination, filters, time-range wording, same-member candidate routes, and correlated sanitized network metadata. It follows only directly observed Facebook group-scoped routes for the same group/member identity, with a maximum of ten queued routes. Controls without a safe observed URL are recorded for refinement rather than guessed or clicked.
 
-`/contributions/` is merely an observed candidate route. Its diagnostic semantics remain incomplete/unknown; the extension does not infer lifetime participation or completeness from its name. An explicit positive member-summary count, matched “member posted to current group” attribution, matched post-action attribution, or wording proving ownership of a comment is stored as `ACTIVE_EVIDENCE_FOUND` and stops traversal before Contributions. Zero summary counts and generic engagement received by content remain non-conclusive. When traversal ends without positive evidence, the structured assessment—not an empty route alone—chooses `INACTIVE_CANDIDATE`, `UNKNOWN`, or `ERROR`.
+`/contributions/` is merely an observed candidate route. Its diagnostic semantics remain incomplete/unknown; the extension does not infer lifetime participation or completeness from its name. Recent accepted evidence is stored as `ACTIVE_EVIDENCE_FOUND` and stops traversal before Contributions. Stale or undated evidence is retained and traversal continues. When traversal ends, the structured recency assessment—not an empty route alone—chooses `INACTIVE_CANDIDATE`, `UNKNOWN`, or `ERROR`.
 
-## Reassess Existing Unknowns
+## Reassess stored results
 
-**Reassess Existing Unknowns** recalculates v1.4 stored `UNKNOWN_ACTIVITY` / `NO_ACTIVITY_EVIDENCE_YET` records without discarding their surfaces or evidence. Sufficient stored coverage is scored locally. If a record lacks minimum coverage, contains a failed/timed-out surface, or has unexhausted pagination, it is returned to `AWAITING_ACTIVITY_RECON` so the next normal queue can revisit Facebook. Existing `ACTIVE` records are never selected.
+**Reassess Stored Results** reuses stored surfaces, accepted/rejected evidence, dates, controls, and coverage. Current UNKNOWN records are always considered. Completed records whose stored `inactivityRecencyDays` differs from the current setting are also reconsidered, enabling (for example) a 240-day-old comment to change from candidate under 180 days to ACTIVE under 365 days without deleting evidence.
 
-In v1.5.1, reassessment also calculates whether missing Posts or Comments coverage could materially lift the current UNKNOWN to the unchanged 70-point threshold. The common stored 60-point case with Posts and Contributions but no Comments is queued for a live Facebook revisit because a validated Comments surface could add 15 points. Existing stored surfaces are preserved, the member returns to `AWAITING_ACTIVITY_RECON`, and the normal one-tab queue attempts the missing live coverage sequentially. A record that already contains valid Comments coverage is scored immediately and is not revisited merely to repeat that surface.
+For v1.4/v1.5 records, v1.6.1 reconstructs explicit source scope conservatively by matching a stored `MEMBER_ACTIVITY_SUMMARY` or member-reaction summary back to the same trusted surface's numeric `Participation Last N days` context and matching source label or activity count/type. It also reads already-structured scope fields and explicit window text retained in evidence descriptions. It never infers a duration from vague “Recent Activity,” “Activity,” or “Group Posts” labels. Recovered scope is persisted into the evidence record for later reassessments.
+
+If stored evidence contains recent participation—by item date or qualifying source window—reassessment returns `ACTIVE`, keeps `activityInspected: true`, and does not revisit Facebook. If it contains only stale/no activity and technical coverage is sufficient, it returns `INACTIVE_CANDIDATE` even when the legacy score is below 70. If the recency decision is insufficient—such as missing member surfaces, failed loads, pagination, a source window broader than policy, or truly undated/unscoped positive activity—the member returns to `AWAITING_ACTIVITY_RECON` for a targeted sequential revisit. The reassessment command also recovers records queued by the v1.6.0 regression, and its displayed totals are recalculated from all current group classifications rather than only the records touched in that run.
 
 ## Review dashboard
 
-**Review Candidates** opens a dashboard whose default filter is **Inactive Candidates**, with additional filters for **Unknown**, **Active**, **Errors**, **Kept**, and **Would Remove**. Each record shows join evidence, membership age, score, confidence, known time window, inspected routes, timestamp, evidence, reason codes, and any manual decision conflict. `KEEP`, `WOULD_REMOVE`, and `UNDECIDED` are stored separately from the automatic classification. `WOULD REMOVE` is available only for a current `INACTIVE_CANDIDATE` and remains a local simulation. If a later inspection proves an already marked member ACTIVE, the dashboard displays an `ACTIVE_AFTER_WOULD_REMOVE` warning and requires human review.
+**Review Candidates** opens a dashboard whose default filter is **Inactive Candidates**, with tabs for **Unknown**, **Active**, **Errors**, **Kept**, and **Would Remove**. Detail filters cover inactivity over 180/270/365 days, stale activity, no observed activity, confidence, and membership age. Sorts include longest/shortest inactive, oldest member, highest confidence, and alphabetical. Each card emphasizes the configured window, most recent detected participation/date/type, days since participation, stale activity, confidence, coverage badges, join age, evidence, and any manual conflict. `KEEP`, `WOULD_REMOVE`, and `UNDECIDED` remain separate from automatic classification. A later recent ACTIVE finding after `WOULD_REMOVE` displays `ACTIVE_AFTER_WOULD_REMOVE`.
 
 ## Queue behavior
 
@@ -164,11 +170,11 @@ In v1.5.1, reassessment also calculates whether missing Posts or Comments covera
 
 The centralized denylist covers Remove, Remove member, Ban, Block, Suspend, Mute, Delete, Message, Invite, Promote, Demote, Report, Decline, Delete post, Remove post, and related state-changing labels. Direct route navigation remains preferred. Stage 2 may now click only a unique, exact Posts or Comments control found inside the current member's Member Summary/Participation region. Before activation it verifies the canonical route's member ID and group ID, the semantic role/context, uniqueness, and the denylist. Generic or duplicate controls are recorded but never clicked.
 
-After a permitted activity-control click, the worker requires a route change, matching active filter, or changed activity-content signature. It then revalidates the same member/group and records headings, relevant text, explicit windows, pagination, empty state, positive/rejected evidence, and semantic ambiguity. A result that fails those checks receives no Posts/Comments negative credit. Positive authored activity still stops immediately as ACTIVE.
+After a permitted activity-control click, the worker requires a route change, matching active filter, or changed activity-content signature. It then revalidates the same member/group and records headings, relevant text, explicit windows, pagination, empty state, positive/rejected evidence, and semantic ambiguity. A result that fails those checks receives no Posts/Comments negative credit. Recent authored activity stops immediately as ACTIVE; stale/undated authored activity is retained while recency assessment continues.
 
 Logical activity surfaces use an activity type plus compact rendered-content signature. Equivalent Posts buttons, tabs, and routes with the same effective content collapse to one logical surface; the same applies to Comments. This prevents duplicate diagnostics and scoring. The review dashboard shows compact 30d, Posts, Comments, and Contributions coverage badges, with missing coverage labeled “not inspected.”
 
-Newly calculated inactivity assessments use coverage schema version 2, which adds control-attempt details, trusted member/group flags, explicit Comments/Posts coverage fields, pagination/empty-state information, semantic status, and logical surface identities. The scoring weights and 70-point threshold are unchanged from v1.5.0.
+Newly calculated inactivity assessments use schema version 4. It retains v1.5 control-attempt, trusted-scope, Comments/Posts, pagination, semantic, and logical-surface coverage while adding the policy days, cutoff, dated items, most recent activity, recent/stale/undated status, sufficiency decision, confidence, unresolved coverage problems, normalized positive evidence, and `SOURCE_WINDOW` / `ITEM_DATE` / `UNRESOLVED` recency bases. The scoring weights remain for diagnostics; 70 is no longer a classification threshold.
 
 ## What is proven locally vs. heuristic
 
@@ -227,27 +233,27 @@ The isolated content script still uses Performance metadata. A separate `page-br
 9. Verify manually that no destructive control is clicked. Compare headings, links, counts, filters, pagination, and empty wording; do not interpret an empty Contributions view as inactivity.
 10. Manually visit an available same-member subroute and verify the panel persists and updates its route/type. Then use **Copy Member Diagnostics**, or return to the control tab and use **Diagnostics → COPY DIAGNOSTIC REPORT**.
 
-This version does not claim complete lifetime-inactivity detection. It records exactly which member-specific surfaces and time windows were observed, then applies a conservative review threshold without asserting that the member has never participated.
+This version does not claim complete lifetime inactivity. It records exactly which member-specific surfaces, dates, and windows were observed, then applies the configured recent-participation policy without asserting that the member has never participated.
 
 Click **COPY DIAGNOSTIC REPORT** and send the sanitized text to a coding agent when Facebook's current structure needs a rule update.
 
 ### Three-member positive-evidence field test
 
-After the inspection-panel test succeeds, set **Recon batch size** to 5 or 10 and leave **Inspection tab behavior** at **Background when possible**. Test an obvious poster, a commenter who may not have posted, and an apparently inactive member. The poster should stop as `ACTIVE_EVIDENCE_FOUND` on the canonical profile without visiting Contributions. The commenter should stop when an accepted member-summary or authored-comment candidate appears. The apparently inactive member should traverse additional observed surfaces and become `INACTIVE_CANDIDATE` only if its score reaches 70 and every minimum-coverage condition passes; otherwise it remains `UNKNOWN_ACTIVITY` or ends in `INSPECTION_ERROR`.
+After the inspection-panel test succeeds, set **Recon batch size** to 5 or 10 and leave **Inspection tab behavior** at **Background when possible**. Test an obvious recent poster, a recent commenter who may not have posted, and an apparently inactive member. The recent poster/commenter should stop as `ACTIVE_EVIDENCE_FOUND` once a qualifying date or explicit recent scope is captured. The apparently inactive member should traverse additional observed surfaces and become `INACTIVE_CANDIDATE` only when the 180-day recency decision is technically sound; failed, paginated, mismatched, or undated evidence remains `UNKNOWN`.
 
 For each member, the stored `activityRecon` record and copied diagnostics report `routesVisited`, `timeToClassificationMs`, `positiveEvidence`, `contributionsVisited`, and `finalReconState`. Verify those five fields against what you observed manually.
 
 ### Inactivity-assessment field test
 
-1. Reload v1.5.1 at `chrome://extensions`, then reload the Facebook Members control page. Existing v1.4/v1.5 audit data is intentionally preserved.
-2. Click **Reassess Existing Unknowns**. Note how many records were scored from stored surfaces and how many were returned to the awaiting queue for missing/ambiguous coverage. Existing ACTIVE records must not change.
-3. Open **Review Candidates**. Confirm **Inactive Candidates** is the default filter and inspect the score components, explicit window, loaded surfaces, timestamp, evidence, and reason codes. Confirm the wording does not claim lifetime inactivity.
+1. Reload v1.6.1 at `chrome://extensions`, then reload the Facebook Members control page. Existing v1.4/v1.5/v1.6 audit data is intentionally preserved.
+2. Leave **Inactivity window** at 180 days and click **Reassess Stored Results**. Note how many records are decided from stored evidence and how many return to the awaiting queue for unresolved recency coverage.
+3. Open **Review Candidates**. Confirm **Inactive Candidates** is the default filter and inspect the policy window, last detected activity, stale activity, confidence, coverage, evidence, and reason codes. Confirm the wording does not claim lifetime inactivity.
 4. Use the **Unknown**, **Active**, and **Errors** filters to compare records. Mark one candidate **KEEP**, another **WOULD REMOVE — DRY RUN**, and verify they appear under the corresponding decision filters after reopening/refreshing the view.
 5. Start a small normal Recon Queue. Confirm ACTIVE members still stop immediately; a member with no positive signal traverses its observed additional safe surfaces before becoming candidate/unknown/error.
-6. Verify a 0 Posts / 0 Comments summary without a clearly captured `Participation Last 30 days` context remains UNKNOWN. Also verify a failed additional surface, uncertain identity/group, or unexhausted pagination prevents candidate classification when the score/minimum gate is not met.
+6. Verify an undated authored activity item outside an explicit recent scope remains UNKNOWN. Also verify a failed required surface, uncertain identity/group, or unexhausted pagination prevents a reliable candidate decision.
 7. Export JSON and verify automatic classifications, structured `inactivityAssessment`, and `manualDecisions` remain separate.
 
-The browser-runnable regression page `tests/two-stage-assessment-tests.html` covers the original ten two-stage cases. `tests/activity-control-tests.html` covers the twelve v1.5.1 control cases: positive and negative Comments results, generic/ambiguous control rejection, group mismatch, pagination, Posts equivalence, stored-UNKNOWN revisit decisions, the realistic 60-to-75 transition, positive override, and destructive-action exclusion.
+The browser-runnable regression page `tests/two-stage-assessment-tests.html` covers the original ten two-stage cases. `tests/activity-control-tests.html` covers the twelve v1.5.1 control cases. `tests/recency-policy-tests.html` covers the v1.6.0 inclusive boundary and date policy. `tests/scoped-recency-tests.html` covers v1.6.1 source-window precedence, legacy evidence migration, long-window ambiguity, ACTIVE preservation, totals integrity, stale conversion, and positive override.
 
 ## Mock/test mode
 
@@ -273,7 +279,7 @@ All audit state is stored locally in the extension's IndexedDB database, `facebo
 - `classifications` — automatic eligibility/activity classifications, evidence, score components, and coverage records.
 - `manualDecisions` — separate `KEEP`, `WOULD_REMOVE`, or `UNDECIDED` decisions and later conflict warnings.
 - `diagnostics` — sanitized initialization, parsing, activity recon, reassessment, and error records.
-- `settings` — grace period, pacing, failure limit, batch size, inspection-tab behavior, test mode, and reset timestamp.
+- `settings` — membership grace period, inactivity recency days, pacing, failure limit, batch size, inspection-tab behavior, test mode, and reset timestamp.
 
 No audit record leaves Chrome unless the administrator explicitly chooses **Export JSON** or copies a sanitized diagnostic report. The project has no backend, telemetry, cloud storage, or remote JavaScript.
 
@@ -327,7 +333,7 @@ Automatic navigation is limited to the selected member’s canonical group profi
 
 ### Everyone is UNKNOWN
 
-Eligible members remain unclassified/awaiting until one-member recon finds a useful read-only activity view. After recon, `UNKNOWN` means the view was absent, partial, or ambiguously scoped. Never reinterpret it as inactivity; use the captured diagnostic report for the next selector refinement.
+Eligible members remain unclassified/awaiting until one-member recon finds a useful read-only activity view. After recon, `UNKNOWN` means recency could not be evaluated reliably—for example because a view failed, identity/group scope did not match, pagination was unresolved, or accepted activity was undated without an explicit recent scope. Use the captured diagnostic report for refinement.
 
 ### Everyone is JOIN_DATE_UNKNOWN
 
@@ -348,7 +354,7 @@ This is an unpacked Manifest V3 extension restricted to Facebook Group pages. `m
 - `service-worker.js` — IndexedDB schema/transactions, atomic audit reset, toolbar/options routing, reusable inspection-tab navigation, and unexpected-route pauses.
 - `db-client.js` — small message-based IndexedDB client.
 - `facebook-rules.js` — centralized Facebook DOM/text heuristics, join parsing, member URL normalization, safe control identification, evidence extraction, and logical surface deduplication.
-- `classifier.js` — eligibility evaluation, positive-evidence override, inactivity scoring, minimum coverage, UNKNOWN reassessment decisions, and manual-decision conflicts.
+- `classifier.js` — eligibility evaluation, activity-date parsing, inclusive recency cutoff, recent/stale/undated evidence assessment, retained coverage scoring, targeted reassessment decisions, and manual-decision conflicts.
 - `diagnostics.js` — sanitized semantic/resource reconnaissance, page-bridge event filtering, snapshots, and scanner errors.
 - `page-bridge.js` — isolated read-only main-world Fetch/XHR response metadata observer.
 - `activity-recon.js` — resumable queue/session controller, single-tab worker, safe Posts/Comments activation, route traversal, Stage 1/Stage 2 evidence persistence, and stored-UNKNOWN reassessment.
@@ -389,10 +395,12 @@ The regression suites can be opened directly in Chrome:
 - `tests/activity-evidence-tests.html` — four positive-evidence cases.
 - `tests/two-stage-assessment-tests.html` — ten two-stage scoring/conflict cases.
 - `tests/activity-control-tests.html` — twelve safe Posts/Comments and reassessment cases.
+- `tests/recency-policy-tests.html` — v1.6.0 recency policy, date parsing, boundary, reassessment, and conflict cases.
+- `tests/scoped-recency-tests.html` — v1.6.1 explicit source-window and stored-ACTIVE reassessment cases.
 
 They can also run under Node by defining a Facebook-like `location`, loading `facebook-rules.js` and `classifier.js`, then requiring the applicable fixture and calling its exported `run()` method. The fixtures are synthetic and anonymized.
 
-For a basic safety audit, search executable source for credential APIs, destructive mutation names, and DOM clicks. At v1.5.1, the expected `.click()` results are the guarded read-only activity control in `activity-recon.js` and the local JSON download anchor in `ui.js`.
+For a basic safety audit, search executable source for credential APIs, destructive mutation names, and DOM clicks. At v1.6.1, the expected `.click()` results are the guarded read-only activity control in `activity-recon.js` and the local JSON download anchor in `ui.js`.
 
 ## Version history
 
@@ -405,6 +413,8 @@ This repository had no Git commits before the v1.5.1 initial commit. The earlier
 - **v1.4.2** — expanded recon batch sizes through 100 and the durable `"all"` sentinel without increasing concurrency.
 - **v1.5.0** — added two-stage inactivity coverage/scoring, stored-UNKNOWN reassessment, filtered review, and manual-decision conflicts.
 - **v1.5.1** — added guarded Posts/Comments control inspection, logical surface deduplication, selective live revisits for missing coverage, and review coverage badges.
+- **v1.6.0** — replaced the score-gated lifetime-oriented interpretation with a configurable recent-participation policy, structured recent/stale/undated evidence, inclusive day cutoff, stored-policy reassessment, and recency-oriented review filters/sorts.
+- **v1.6.1** — fixed stored ACTIVE reassessment by preserving/reconstructing explicit source-window semantics, added source-vs-item recency diagnostics, recovered erroneously queued v1.6.0 records, and recalculated post-reassessment totals from the full current group state.
 
 ## Known limitations
 
@@ -413,8 +423,9 @@ This repository had no Git commits before the v1.5.1 initial commit. The earlier
 - Member discovery covers records Facebook has rendered/loaded. Manual scrolling is still needed, and a partially loaded list produces a partial audit.
 - Activity surfaces often have ambiguous, filtered, ranked, recent, or undocumented semantics. `/contributions/` is not treated as lifetime participation.
 - Reaction history may be absent or incomplete. A generic reaction count received by displayed content does not prove the member reacted.
-- The extension cannot currently prove lifetime inactivity. `INACTIVE_CANDIDATE` means the observed evidence met a review threshold, not that the member never participated.
-- Unexhausted pagination, timeouts, uncertain identity/group matching, or failed surfaces reduce confidence and generally preserve `UNKNOWN`.
+- The extension cannot prove lifetime inactivity. `INACTIVE_CANDIDATE` means no meaningful group participation was detected inside the configured recency window during a technically sufficient inspection.
+- Facebook timestamps may be missing, locale-dependent, approximate, or detached from rendered attribution. Undated accepted activity outside an explicit recent scope remains UNKNOWN, and approximate boundary dates are not forced into a class.
+- Unexhausted pagination, timeouts, uncertain identity/group matching, unsafe/ambiguous controls, or failed required surfaces preserve `UNKNOWN` or `ERROR`.
 - Chrome can throttle a background Facebook tab. Use **Keep visible** only when field testing demonstrates that background rendering is unreliable.
 - Text parsing is primarily based on the English Facebook UI examples currently observed.
 - No destructive moderation action exists; final decisions and any Facebook action remain manual.

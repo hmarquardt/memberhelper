@@ -75,6 +75,7 @@
         item.membershipAgeMonthsApprox === (member.membershipAgeMonthsApprox ?? null) &&
         item.groupRoleEvaluated === (member.groupRole || null) &&
         item.activityEvidenceFingerprint === JSON.stringify(member.activity || {}) &&
+        (!item.activityInspected || item.inactivityRecencyDays === state.settings?.inactivityRecencyDays) &&
         item.eligibilityEvaluationDate === evaluationDay;
     });
     state.discovered = members.length;
@@ -176,11 +177,25 @@
     let result = gate;
     if (!gate.classification && member.activityInspection?.completedAt) {
       const { classification: _classification, method: _method, evidence: _evidence, ...gateFields } = gate;
+      const storedRecon = member.activityRecon || {};
+      const storedPositiveEvidence = [...(storedRecon.positiveEvidence || []), ...(member.activityInspection.evidence || [])]
+        .filter(root.classifier.isPositiveActivityEvidence);
+      const primaryPositiveEvidence = storedPositiveEvidence.filter(root.classifier.isPrimaryPositiveActivityEvidence);
+      const reassessmentPositiveEvidence = root.facebookRules.dedupeEvidence(primaryPositiveEvidence.length ? primaryPositiveEvidence : storedPositiveEvidence);
+      const reassessed = (storedRecon.surfacesObserved?.length || reassessmentPositiveEvidence.length) ? root.classifier.inactivityAssessment(storedRecon.surfacesObserved || [], {
+        positiveEvidence: reassessmentPositiveEvidence,
+        surfaceAttempts: storedRecon.inactivityAssessment?.coverage?.surfacesAttempted || [],
+        activityControlInteractions: storedRecon.activityControlInteractions || [],
+        inactivityRecencyDays: state.settings.inactivityRecencyDays
+      }) : null;
+      const normalizedPositiveEvidence = reassessed?.normalizedPositiveEvidence || reassessmentPositiveEvidence;
       result = {
-        classification: member.activityInspection.classification,
-        method: member.activityInspection.method,
-        evidence: member.activityInspection.evidence || gate.evidence,
-        reason: member.activityInspection.reason,
+        classification: reassessed?.classification || member.activityInspection.classification,
+        method: reassessed ? 'stored_surface_recency_reassessment' : member.activityInspection.method,
+        evidence: reassessed ? root.facebookRules.dedupeEvidence([...normalizedPositiveEvidence, ...(reassessed.evidence || [])]) : member.activityInspection.evidence || gate.evidence,
+        normalizedPositiveEvidence,
+        reason: reassessed?.reason || member.activityInspection.reason,
+        inactivityAssessment: reassessed || member.activityInspection.inactivityAssessment || null,
         ...gateFields,
         activityInspected: true
       };
@@ -219,6 +234,11 @@
       joinParserRuleEvaluated: result.joinParserRuleEvaluated,
       groupRoleEvaluated: member.groupRole || null,
       activityEvidenceFingerprint: JSON.stringify(member.activity || {}),
+      inactivityScore: result.inactivityAssessment?.inactivityScore ?? null,
+      inactivityConfidence: result.inactivityAssessment?.confidence || null,
+      inactivityRecencyDays: result.activityInspected ? state.settings.inactivityRecencyDays : null,
+      recencyAssessment: result.inactivityAssessment?.recencyAssessment || null,
+      inactivityAssessment: result.inactivityAssessment || null,
       eligibilityRuleVersion: result.eligibilityRuleVersion,
       activityInspected: result.activityInspected,
       eligibilityEvaluatedAt: evaluatedAt,
@@ -226,7 +246,7 @@
       inspectedAt: result.activityInspected ? evaluatedAt : null,
       sourcePage: root.facebookRules.sanitizedCurrentUrl()
     };
-    await auditPut('members', {
+    const updatedMember = {
       ...member,
       minimumMembershipMonths: result.minimumMembershipMonths,
       eligibleForActivityReview: result.eligibleForActivityReview,
@@ -244,9 +264,17 @@
       joinDatePrecisionEvaluated: result.joinDatePrecisionEvaluated,
       joinParserRuleEvaluated: result.joinParserRuleEvaluated,
       activityInspectionStatus: result.activityInspected ? 'COMPLETE' : result.eligibleForActivityReview ? 'AWAITING_RECON' : 'NOT_ELIGIBLE',
-      activityReconState: result.activityInspected ? (member.activityReconState || 'UNKNOWN_ACTIVITY') : result.eligibleForActivityReview ? 'AWAITING_ACTIVITY_RECON' : 'NOT_ELIGIBLE'
-    });
+      activityInspection: result.activityInspected ? { ...(member.activityInspection || {}), classification: result.classification, reason: result.reason, evidence: result.evidence, inactivityAssessment: result.inactivityAssessment || member.activityInspection?.inactivityAssessment } : member.activityInspection,
+      activityRecon: result.activityInspected && member.activityRecon ? { ...member.activityRecon, positiveEvidence: result.normalizedPositiveEvidence || member.activityRecon.positiveEvidence, finalClassification: result.classification, inactivityAssessment: result.inactivityAssessment || member.activityRecon.inactivityAssessment, reason: result.reason } : member.activityRecon,
+      activityReconState: result.activityInspected ? (result.classification === 'ACTIVE' ? 'ACTIVE_EVIDENCE_FOUND' : result.classification === 'INACTIVE_CANDIDATE' ? 'INACTIVE_CANDIDATE' : result.classification === 'ERROR' ? 'INSPECTION_ERROR' : 'UNKNOWN_ACTIVITY') : result.eligibleForActivityReview ? 'AWAITING_ACTIVITY_RECON' : 'NOT_ELIGIBLE'
+    };
+    await auditPut('members', updatedMember);
     await auditPut('classifications', record);
+    if (result.classification === 'ACTIVE') {
+      const decision = await root.db.get('manualDecisions', member.key);
+      const conflict = root.classifier.manualDecisionConflict(result.classification, decision);
+      if (conflict) await auditPut('manualDecisions', { ...decision, conflict: { ...conflict, detectedAt: evaluatedAt }, updatedAt: evaluatedAt });
+    }
     return result;
   }
   function classifyMember(member) { return trackedScannerOperation(() => classifyMemberCore(member)); }
@@ -288,6 +316,7 @@
         previous.membershipAgeMonthsApprox === (member.membershipAgeMonthsApprox ?? null) &&
         previous.groupRoleEvaluated === (member.groupRole || null) &&
         previous.activityEvidenceFingerprint === JSON.stringify(member.activity || {}) &&
+        (!previous.activityInspected || previous.inactivityRecencyDays === state.settings.inactivityRecencyDays) &&
         previous.eligibilityEvaluationDate === evaluationDay;
       if (canReuse) continue;
       try {
