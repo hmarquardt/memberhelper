@@ -45,7 +45,9 @@
 .fbga-modal-layer { position: fixed; inset: 0; z-index: 2147483647; display: grid; place-items: center; padding: 20px; background: rgba(0,0,0,.55); font: 14px/1.45 system-ui, sans-serif; }
 .fbga-modal { width: min(760px, 100%); max-height: min(820px, 92vh); overflow: auto; color: #17202a; background: #fff; border-radius: 10px; box-shadow: 0 14px 45px rgba(0,0,0,.4); }
 .fbga-modal-header { position: sticky; top: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 18px; color: #fff; background: #263d69; }
-.fbga-modal-header h2 { margin: 0; font-size: 18px; }
+.fbga-modal-header h2 { margin: 0; color: #fff !important; font-size: 18px; }
+.fbga-modal-header .fbga-button { color: #fff; border-color: rgba(255,255,255,.75); background: transparent; }
+.fbga-modal-header .fbga-button:hover { background: rgba(255,255,255,.14); }
 .fbga-modal-content { padding: 18px; }
 .fbga-report { max-height: 560px; overflow: auto; padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: #d9e2ec; background: #17202a; border-radius: 6px; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .fbga-review-card h3 { margin: 0 0 14px; font-size: 24px; }
@@ -53,6 +55,7 @@
 .fbga-coverage-badges span { padding: 4px 7px; border-radius: 999px; font-size: 12px; font-weight: 800; }
 .fbga-coverage-ok { color: #195c36; background: #dff5e8; }
 .fbga-coverage-missing { color: #7a3f00; background: #fff0d5; }
+.fbga-coverage-badges span { border: 1px solid currentColor; }
 .fbga-review-row { display: grid; grid-template-columns: 150px 1fr; gap: 10px; padding: 5px 0; border-bottom: 1px solid #e6e9ed; }
 .fbga-review-label { font-weight: 700; }
 .fbga-review-actions { margin-top: 14px; }
@@ -62,4 +65,9 @@
 .fbga-conflict { padding: 10px; color: #7e2020; background: #ffeaea; border: 2px solid #a82828; border-radius: 5px; font-weight: 800; }
 .fbga-simulate { min-height: 54px; border: 3px solid #7b2c00; color: #3d1600; background: #ffcf87; }
 .fbga-progress { color: #52606d; }
+.fbga-awaiting-summary { margin: 0 0 14px; padding: 8px 10px; color: #4c3a16; background: #fff8e8; border: 1px solid #d9a441; border-radius: 5px; }
+.fbga-review-plain-note { margin: 10px 0; color: #52606d; font-size: 12px; }
+.fbga-technical-details { margin-top: 12px; border-top: 1px solid #d8dde3; padding-top: 9px; }
+.fbga-technical-details summary { cursor: pointer; color: #263d69; font-weight: 800; }
+.fbga-technical-details pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #52606d; background: #f5f7fa; padding: 9px; border-radius: 5px; font: 11px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; }
 @media (max-width: 560px) { #fbga-panel { right: 6px; bottom: 6px; width: min(320px, calc(100vw - 12px)); } .fbga-review-row { grid-template-columns: 1fr; } }

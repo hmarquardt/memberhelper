@@ -11,6 +11,7 @@
   let reviewFilter = 'INACTIVE_CANDIDATE';
   let reviewDetailFilter = 'ALL';
   let reviewSort = 'LONGEST_INACTIVE';
+  let reviewModel = null;
 
   function element(tag, options = {}, children = []) {
     const node = document.createElement(tag);
@@ -147,6 +148,9 @@
     closeModal();
     const layer = element('div', { id: 'fbga-modal-layer', className: 'fbga-modal-layer' });
     const dialog = element('section', { className: 'fbga-modal' });
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-label', title);
     const header = element('header', { className: 'fbga-modal-header' }, [
       element('h2', { text: title }),
       button('Close', closeModal, 'fbga-subtle')
@@ -341,6 +345,17 @@
     return new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }).format(date);
   }
 
+  function formatLocalDateTime(value) {
+    if (!value) return null;
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+  }
+
+  function humanClassification(value) {
+    return ({ INACTIVE_CANDIDATE: 'Candidate for review', UNKNOWN: 'Needs more information', ACTIVE: 'Recent activity found', ERROR: 'Inspection problem', AWAITING: 'Awaiting inspection' })[value] || value || 'Not classified';
+  }
+
   function renderReviewCard() {
     const content = document.querySelector('#fbga-modal-layer .fbga-modal-content');
     if (!content) return;
@@ -354,6 +369,7 @@
       const count = reviewAllItems.filter((candidate) => key === 'KEEP' || key === 'WOULD_REMOVE'
         ? candidate.decision?.decision === key : candidate.classification.classification === key).length;
       const filterButton = button(`${label} (${count})`, () => { reviewFilter = key; reviewIndex = 0; applyReviewFilter(); renderReviewCard(); }, key === reviewFilter ? 'fbga-filter-active' : 'fbga-subtle');
+      filterButton.setAttribute('aria-pressed', String(key === reviewFilter));
       filters.append(filterButton);
     }
     const selectControls = element('div', { className: 'fbga-review-filters' });
@@ -378,9 +394,16 @@
     sortSelect.addEventListener('change', () => { reviewSort = sortSelect.value; reviewIndex = 0; applyReviewFilter(); renderReviewCard(); });
     selectControls.append(detailSelect, sortSelect);
     content.append(filters, selectControls);
+    if (reviewModel?.counts?.AWAITING) content.append(element('p', { className: 'fbga-awaiting-summary', text: `${reviewModel.counts.AWAITING} eligible members have not been inspected yet.` }));
+    const renderedCandidateCount = reviewAllItems.filter((candidate) => candidate.classification.classification === 'INACTIVE_CANDIDATE').length;
+    if (reviewModel?.counts?.canonicalCandidateCount !== renderedCandidateCount) {
+      content.append(element('p', { className: 'fbga-error', text: `${reviewModel?.counts?.canonicalCandidateCount || 0} canonical candidates, ${renderedCandidateCount} rendered. Review data may be incomplete; see Diagnostics.` }));
+    }
     const item = reviewItems[reviewIndex];
     if (!item) {
-      content.append(element('p', { text: `No records in ${filterLabels[reviewFilter]}.` }));
+      if (reviewFilter === 'INACTIVE_CANDIDATE' && reviewModel?.counts?.canonicalCandidateCount > 0 && renderedCandidateCount === 0) {
+        content.append(element('p', { className: 'fbga-error', text: `${reviewModel.counts.canonicalCandidateCount} candidates exist in audit data, but the review list could not render them.` }));
+      } else content.append(element('p', { text: `No records in ${filterLabels[reviewFilter] || reviewFilter}.` }));
       return;
     }
     const { member, classification, decision } = item;
@@ -408,39 +431,56 @@
     const card = element('article', { className: 'fbga-review-card' });
     const coverageBadges = element('div', { className: 'fbga-coverage-badges' });
     for (const [label, observed] of [
-      ['30d', coverage.memberSummary?.observed === true && windowDays === 30],
+      ['30d summary', coverage.memberSummary?.observed === true && windowDays === 30],
       ['Posts', coverage.groupPostsSurface?.observed === true],
       ['Comments', coverage.commentsSurface?.observed === true],
       ['Contributions', coverage.contributionsSurface?.observed === true]
-    ]) coverageBadges.append(element('span', { className: observed ? 'fbga-coverage-ok' : 'fbga-coverage-missing', text: observed ? `${label} ✓` : `${label} — not inspected` }));
+    ]) coverageBadges.append(element('span', { className: observed ? 'fbga-coverage-ok' : 'fbga-coverage-missing', text: observed ? `${label} inspected` : `${label} not inspected` }));
+    const policyDays = recency.recencyPolicyDays || classification.inactivityRecencyDays || 180;
+    const plainReason = classification.classification === 'INACTIVE_CANDIDATE'
+      ? `No verified participation found within the ${policyDays}-day review window.`
+      : classification.classification === 'UNKNOWN' && assessment.unresolvedAuthorshipEvidenceFound
+        ? 'Possible member activity was found, but its date could not be verified.'
+        : classification.reason || 'No additional explanation was recorded.';
+    const technical = element('details', { className: 'fbga-technical-details' });
+    technical.append(element('summary', { text: 'Technical details' }));
+    const technicalPre = element('pre', { text: JSON.stringify({
+      classification: classification.classification,
+      activityReconState: member.activityReconState,
+      inactivityScore: classification.inactivityScore,
+      reasonCodes: classification.reasonCodes || assessment.reasonCodes || [],
+      surfacesInspected: surfaces,
+      inspectedAtISO: classification.inspectedAt || member.activityRecon?.completedAt || null,
+      recencyPolicyDays: policyDays,
+      cutoffDate: recency.cutoffDate || null,
+      assessmentSchemaVersion: assessment.schemaVersion || null,
+      reassessment: member.activityRecon?.reassessment || classification.reassessment || null
+    }, null, 2) });
+    technical.append(technicalPre);
     card.append(
       element('h3', { text: member.displayName }),
       coverageBadges,
       labelledValue('Joined', member.joinDate || member.joinDateRaw || member.joinedText),
       labelledValue('Membership age', Number.isFinite(classification.membershipAgeMonths) ? `${classification.membershipAgeMonths} months` : Number.isFinite(classification.membershipAgeMonthsApprox) ? `Approximately ${classification.membershipAgeMonthsApprox} months` : null),
       labelledValue('Minimum required age', `${classification.minimumMembershipMonths} months`),
+      labelledValue('Classification', humanClassification(classification.classification)),
       labelledValue('Posts', activity.posts),
       labelledValue('Comments', activity.comments),
       labelledValue('Reactions', activity.reactions),
-      labelledValue('Classification', classification.classification),
-      labelledValue('Inactivity window', `${recency.recencyPolicyDays || classification.inactivityRecencyDays || 180} days`),
-      labelledValue('Activity recency', recencySummary),
-      labelledValue('Days since detected participation', Number.isFinite(recency.daysSinceMostRecentActivity) ? `${recency.daysSinceMostRecentActivity} days` : null),
-      labelledValue('Historical activity', recency.staleActivityFound ? `${recency.staleActivityCount} stale activity item(s) observed` : 'No stale activity observed'),
-      labelledValue('Recent activity', recentSourceWindow ? `Recent activity confirmed within Facebook's ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`} participation summary.` : recency.recentActivityFound ? 'Trustworthy recent activity found from an item date.' : classification.classification === 'UNKNOWN' ? 'Recency could not be determined reliably' : 'No meaningful participation detected inside the configured window'),
-      labelledValue('Coverage score', Number.isFinite(classification.inactivityScore) ? `${classification.inactivityScore}/100 (confidence aid, not a removal probability)` : null),
+      labelledValue('Participation summary', Number.isFinite(windowDays) ? `Facebook — Last ${windowDays} days` : 'Facebook activity summary'),
+      labelledValue('Recent activity', recencySummary),
+      labelledValue('Older activity', recency.staleActivityFound ? `${recency.staleActivityCount} older participation item(s) detected` : 'No older activity was detected'),
       labelledValue('Confidence', classification.inactivityConfidence || assessment.confidence),
-      labelledValue('Known window', Number.isFinite(windowDays) ? `Facebook Participation Last ${windowDays} days` : recentSourceWindow ? `Facebook ${recentSourceWindow.sourceWindowLabel || `Last ${recentSourceWindow.sourceWindowDays} days`}` : 'No explicit time window captured'),
-      labelledValue('Surfaces inspected', surfaces.length ? surfaces.join(', ') : 'None recorded'),
-      labelledValue('Inspected', classification.inspectedAt || member.activityRecon?.completedAt),
+      labelledValue('Inspected', formatLocalDateTime(classification.inspectedAt || member.activityRecon?.completedAt)),
       labelledValue('Manual decision', decision?.decision || 'UNDECIDED'),
+      element('p', { className: 'fbga-review-plain-note', text: `${plainReason} This assessment applies to the configured review window, not lifetime activity.` }),
       element('h4', { text: 'Evidence' })
     );
     if (conflict) card.append(element('p', { className: 'fbga-conflict', text: conflict.warning }));
     const list = element('ul');
     for (const itemEvidence of classification.evidence || []) list.append(element('li', { text: `${itemEvidence.description} (${itemEvidence.source})` }));
-    if (!list.children.length) list.append(element('li', { text: classification.reason || 'No evidence summary stored.' }));
-    if (assessment.reasonCodes?.length) card.append(labelledValue('Reason codes', assessment.reasonCodes.join(', ')));
+    if (!list.children.length) list.append(element('li', { text: plainReason }));
+    card.append(technical);
     const actions = element('div', { className: 'fbga-review-actions' });
     actions.append(button('KEEP', () => storeDecision(item, 'KEEP')));
     if (classification.classification === 'INACTIVE_CANDIDATE') {
@@ -494,11 +534,36 @@
     const state = root.scanner.state();
     const groupKey = state.group?.id || state.group?.urlKey;
     const [members, classifications, decisions] = await Promise.all([root.db.getAll('members'), root.db.getAll('classifications'), root.db.getAll('manualDecisions')]);
-    const byKey = new Map(members.filter((item) => item.groupKey === groupKey).map((item) => [item.key, item]));
-    const decisionsByKey = new Map(decisions.map((item) => [item.memberKey || item.key, item]));
-    reviewAllItems = classifications
-      .filter((item) => item.groupKey === groupKey && ['INACTIVE_CANDIDATE', 'UNKNOWN', 'ACTIVE', 'ERROR'].includes(item.classification) && byKey.has(item.memberKey || item.key) && isCurrentClassification(item, byKey.get(item.memberKey || item.key), state.settings))
-      .map((classification) => ({ classification, member: byKey.get(classification.memberKey || classification.key), decision: decisionsByKey.get(classification.memberKey || classification.key) || null }));
+    reviewModel = root.reviewQueue.buildReviewModel(members, classifications, decisions, groupKey);
+    const classificationByKey = new Map(classifications.map((item) => [item.memberKey || item.key, item]));
+    reviewAllItems = reviewModel.models.map((review) => {
+      const member = members.find((item) => item.key === review.memberKey);
+      const stored = classificationByKey.get(review.memberKey) || {};
+      const classification = {
+        ...stored,
+        classification: review.normalizedClassification,
+        inactivityAssessment: review.assessment,
+        recencyAssessment: review.recency,
+        inactivityScore: review.inactivityScore,
+        inactivityConfidence: review.confidence,
+        reason: review.reason,
+        reasonCodes: review.reasonCodes,
+        membershipAgeMonths: review.membershipAgeMonths,
+        membershipAgeMonthsApprox: member.membershipAgeMonthsApprox,
+        minimumMembershipMonths: member.minimumMembershipMonths,
+        inspectedAt: stored.inspectedAt || member.activityRecon?.completedAt
+      };
+      return { classification, member, decision: review.manualDecisionRecord, review };
+    });
+    const renderedCounts = reviewAllItems.reduce((counts, item) => { counts[item.classification.classification] = (counts[item.classification.classification] || 0) + 1; return counts; }, {});
+    const countInvariants = {
+      candidates: renderedCounts.INACTIVE_CANDIDATE === reviewModel.counts.canonicalCandidateCount,
+      unknown: renderedCounts.UNKNOWN === reviewModel.counts.canonicalUnknownCount,
+      active: renderedCounts.ACTIVE === reviewModel.counts.canonicalActiveCount,
+      errors: renderedCounts.ERROR === (reviewModel.counts.ERROR || 0),
+      awaiting: renderedCounts.AWAITING === (reviewModel.counts.AWAITING || 0)
+    };
+    await root.db.put('diagnostics', { at: reviewModel.builtAt, severity: 'review_queue', groupKey, persistedMembersRead: reviewModel.counts.persistedMembersRead, canonicalCandidateCount: reviewModel.counts.canonicalCandidateCount, canonicalUnknownCount: reviewModel.counts.canonicalUnknownCount, canonicalActiveCount: reviewModel.counts.canonicalActiveCount, canonicalAwaitingCount: reviewModel.counts.AWAITING || 0, canonicalErrorCount: reviewModel.counts.ERROR || 0, manualDecisionCount: reviewModel.counts.manualDecisionCount, renderedCounts, countInvariants, renderedCandidateCount: renderedCounts.INACTIVE_CANDIDATE || 0, reviewModelBuiltAt: reviewModel.builtAt });
     applyReviewFilter();
   }
 

@@ -166,6 +166,8 @@ Reassessment also includes completed ACTIVE records whose summary evidence lacks
 
 **Review Candidates** opens a dashboard whose default filter is **Inactive Candidates**, with tabs for **Unknown**, **Active**, **Errors**, **Kept**, and **Would Remove**. Detail filters cover inactivity over 180/270/365 days, stale activity, no observed activity, confidence, and membership age. Sorts include longest/shortest inactive, oldest member, highest confidence, and alphabetical. Each card emphasizes the configured window, most recent detected participation/date/type, days since participation, stale activity, confidence, coverage badges, join age, evidence, and any manual conflict. `KEEP`, `WOULD_REMOVE`, and `UNDECIDED` remain separate from automatic classification. A later recent ACTIVE finding after `WOULD_REMOVE` displays `ACTIVE_AFTER_WOULD_REMOVE`.
 
+Since v1.6.5, review membership is rebuilt from the complete persisted `members` store for the current group and joined to `manualDecisions`. It is independent of the current scan run, batch, historical classification snapshot, and any transient review queue. A canonical eligible member whose current `activityReconState` is `INACTIVE_CANDIDATE` appears in Candidates even when optional assessment fields are missing; awaiting members are shown only in the separate “eligible members have not been inspected yet” summary, never in Unknown. Unknown includes only explicit `UNKNOWN_ACTIVITY` (or a compatible historical equivalent). The same normalized review model supplies tab counts and rows, and persisted-versus-rendered mismatches are surfaced in diagnostics instead of an unexplained empty state. v1.6.5.1 presents plain-language evidence by default, with routes, reason codes, raw timestamps, scores, and schema metadata behind a collapsed **Technical details** disclosure. Manual decisions remain separate local metadata, so KEEP or WOULD REMOVE never overwrites classifier output.
+
 ## Queue behavior
 
 **Start Recon Queue** uses the configured batch size, waits conservatively between members, and reuses the same tab. Batch size limits how many newly processed members complete before that queue stops; concurrency remains exactly one. **All eligible** is stored as the durable `"all"` sentinel and snapshots the keys of currently awaiting eligible members when the queue starts. Completed members are excluded. Members discovered later wait for the next queue start. **Pause**, **Resume**, **Open Current Member**, and **Skip Current** operate on the saved session and continue with the next unprocessed member. Changing the setting affects the next queue start, not an already-running batch.
@@ -371,6 +373,7 @@ This is an unpacked Manifest V3 extension restricted to Facebook Group pages. `m
 - `page-bridge.js` — isolated read-only main-world Fetch/XHR response metadata observer.
 - `activity-recon.js` — resumable queue/session controller, single-tab worker, safe Posts/Comments activation, route traversal, Stage 1/Stage 2 evidence persistence, and stored-UNKNOWN reassessment.
 - `scanner.js` — same-row member discovery, eligibility queue preparation, persistence/resume, counters, pacing/pauses, canonical subroute cleanup, and mock data.
+- `review-queue.js` — pure canonical review-model normalization from current-group members, classification states, and manual decisions; it is independent of scan-run membership and historical schema details.
 - `ui.js`, `ui.css` — control and inspection panels, coverage badges, review dashboard, JSON export, diagnostics, and local decision simulation.
 - `content.js` — route-aware initialization, SPA observation, bridge readiness, and service-worker message handling.
 - `options.html`, `options.js`, `options.css` — local settings and mock cleanup.
@@ -418,6 +421,7 @@ The regression suites can be opened directly in Chrome:
 - `tests/element-provenance-tests.html` — v1.6.4.3 live DOM element retention, card binding, timestamp extraction, duplicate attribution isolation, and text-only origin failures.
 - `tests/live-text-fallback-tests.html` — v1.6.4.4 provenance gating for headings, relevant text, section text, and semantic-control fallback candidates.
 - `tests/unresolved-authorship-fixtures.js` — v1.6.4.5 unresolved text-only authorship, classification precedence, and targeted-revisit fixtures.
+- `tests/review-queue-tests.html` — v1.6.5.2 browser-visible Review Queue population, schema compatibility, decision persistence, group isolation, count separation, modal contrast, plain-language presentation, and rendered Technical details visibility fixture.
 
 They can also run under Node by defining a Facebook-like `location`, loading `facebook-rules.js` and `classifier.js`, then requiring the applicable fixture and calling its exported `run()` method. The fixtures are synthetic and anonymized.
 
@@ -444,6 +448,9 @@ This repository had no Git commits before the v1.5.1 initial commit. The earlier
 - **v1.6.4.3** — preserved live authorship origin Elements through candidate acceptance, semantic card binding, and timestamp extraction; separated text-only live failures from genuine card-binding failures without changing dispatch or classification policy.
 - **v1.6.4.4** — made live authored-evidence acceptance provenance-gated: only element-backed candidates can affect classification, while headings/relevant-text fallbacks are bounded diagnostics with explicit rejection codes.
 - **v1.6.4.5** — made credible text-only live authorship clues unresolved inactivity evidence: they cannot establish ACTIVE, but they block INACTIVE_CANDIDATE and trigger targeted reassessment.
+- **v1.6.5** — repaired the Review Queue to reconstruct Candidates, Unknown, Active, and Errors from canonical current-group members plus manual decisions, independent of scan runs and historical schema snapshots; added normalized review-model diagnostics and mismatch-safe empty states.
+- **v1.6.5.1** — corrected Unknown/Awaiting count separation, added count/list invariants, improved modal contrast and accessibility, and moved technical review metadata behind a collapsed disclosure with human-readable evidence and inspection times.
+- **v1.6.5.2** — corrected the browser fixture to test rendered visibility and disclosure containment rather than incorrectly treating DOM text presence in a closed `<details>` as visible.
 
 ## Known limitations
 
