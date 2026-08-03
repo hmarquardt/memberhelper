@@ -73,17 +73,22 @@
     };
   }
 
-  function buildReviewModel(members = [], classifications = [], decisions = [], groupKey) {
+  function buildReviewModel(members = [], classifications = [], decisions = [], groupKey, workflows = [], actions = []) {
     const currentMembers = members.filter((member) => member.groupKey === groupKey);
     const classificationByKey = new Map(classifications.map((item) => [item.memberKey || item.key, item]));
-    const models = currentMembers.map((member) => normalizeMemberForReview(member, classificationByKey.get(member.key) || {}, findDecision(member, decisions)));
+    const workflowByKey = new Map(workflows.map((item) => [item.memberKey || item.key, item]));
+    const models = currentMembers.map((member) => ({ ...normalizeMemberForReview(member, classificationByKey.get(member.key) || {}, findDecision(member, decisions)), removalWorkflow: workflowByKey.get(member.key) || null }));
     const counts = models.reduce((result, item) => {
       result[item.normalizedClassification] = (result[item.normalizedClassification] || 0) + 1;
       if (item.manualDecision === 'KEEP') result.kept += 1;
       if (item.manualDecision === 'WOULD_REMOVE') result.wouldRemove += 1;
+      if (item.manualDecision === 'SKIP') result.skipped += 1;
+      if (item.removalWorkflow?.removalWorkflowState === 'READY_FOR_CONFIRMATION') result.removalReady += 1;
+      if (['STALE_REVIEW', 'IDENTITY_MISMATCH', 'CLASSIFICATION_CHANGED'].includes(item.removalWorkflow?.removalWorkflowState) || item.conflict) result.conflicts += 1;
       if (item.manualDecision === 'SKIP' || item.manualDecision === 'UNDECIDED') result.unreviewed += item.manualDecision === 'UNDECIDED' ? 1 : 0;
       return result;
-    }, { ACTIVE: 0, INACTIVE_CANDIDATE: 0, UNKNOWN: 0, ERROR: 0, AWAITING: 0, kept: 0, wouldRemove: 0, unreviewed: 0 });
+    }, { ACTIVE: 0, INACTIVE_CANDIDATE: 0, UNKNOWN: 0, ERROR: 0, AWAITING: 0, kept: 0, wouldRemove: 0, skipped: 0, removalReady: 0, conflicts: 0, unreviewed: 0 });
+    counts.simulatedComplete = actions.filter((item) => item.groupKey === groupKey && item.result === 'SIMULATED_SUCCESS').length;
     counts.persistedMembersRead = currentMembers.length;
     counts.canonicalCandidateCount = counts.INACTIVE_CANDIDATE;
     counts.canonicalUnknownCount = counts.UNKNOWN;

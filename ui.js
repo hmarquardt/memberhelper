@@ -159,6 +159,7 @@
     dialog.append(header, content);
     layer.append(dialog);
     layer.addEventListener('click', (event) => { if (event.target === layer) closeModal(); });
+    layer.addEventListener('keydown', (event) => { if (event.key === 'Escape' && dialog.dataset.writing !== 'true') closeModal(); });
     document.documentElement.append(layer);
     return content;
   }
@@ -268,8 +269,9 @@
   async function exportJson() {
     const state = root.scanner.state();
     const groupKey = state.group?.id || state.group?.urlKey;
-    const [allMembers, allClassifications, allDecisions, scanRuns, settings] = await Promise.all([
+    const [allMembers, allClassifications, allDecisions, allWorkflows, allActions, scanRuns, settings] = await Promise.all([
       root.db.getAll('members'), root.db.getAll('classifications'), root.db.getAll('manualDecisions'),
+      root.db.getAll('removalWorkflows'), root.db.getAll('moderationActions'),
       root.db.getAll('scanRuns'), root.db.getSettings()
     ]);
     const members = allMembers.filter((item) => item.groupKey === groupKey);
@@ -277,6 +279,8 @@
     const memberByKey = new Map(members.map((item) => [item.key, item]));
     const classifications = allClassifications.filter((item) => memberKeys.has(item.memberKey || item.key) && isCurrentClassification(item, memberByKey.get(item.memberKey || item.key), settings));
     const manualDecisions = allDecisions.filter((item) => memberKeys.has(item.memberKey));
+    const removalWorkflow = allWorkflows.filter((item) => memberKeys.has(item.memberKey));
+    const moderationActions = allActions.filter((item) => memberKeys.has(item.memberKey));
     const totals = root.classifier.computeGroupTotals(allMembers, { groupKey });
     const payload = {
       extension: { name: chrome.runtime.getManifest().name, version: chrome.runtime.getManifest().version, safetyMode: 'DRY_RUN_ONLY' },
@@ -287,6 +291,9 @@
       members,
       classifications,
       manualDecisions,
+      removalWorkflow,
+      moderationActions,
+      review: { decisions: manualDecisions, removalWorkflow, moderationActions },
       scanRuns: scanRuns.filter((item) => item.groupKey === groupKey),
       privacyNote: 'No credentials, cookies, tokens, authentication headers, or response payloads are collected or exported.'
     };
@@ -300,35 +307,123 @@
     setStatus(`Exported ${members.length} member records locally`);
   }
 
-  // SAFETY: This is the only "removal" concept in V1. It writes a local review
-  // decision. There is intentionally no Facebook removal/ban/mute implementation.
-  async function simulateRemovalDecision(member, classification) {
-    if (member.eligibleForActivityReview !== true) throw new Error('Simulation blocked: member has not passed the current membership-age gate');
-    if (classification?.classification !== 'INACTIVE_CANDIDATE') throw new Error('Simulation blocked: only an INACTIVE_CANDIDATE can be marked WOULD_REMOVE');
-    await root.db.put('manualDecisions', {
-      key: member.key, memberKey: member.key, groupKey: member.groupKey,
-      decision: 'WOULD_REMOVE', dryRun: true, decidedAt: new Date().toISOString(),
-      classificationAtDecision: classification.classification,
-      inactivityScoreAtDecision: classification.inactivityScore ?? null,
-      joinDate: member.joinDate,
-      minimumMembershipMonths: member.minimumMembershipMonths,
-      eligibleForActivityReview: true,
-      note: 'Simulation only. No Facebook control was clicked and no Facebook request was made.'
-    });
-  }
-
-  async function storeDecision(item, decision) {
+  async function storeDecision(item, decision, note = '') {
     const { member, classification } = item;
-    if (decision === 'WOULD_REMOVE') await simulateRemovalDecision(member, classification);
-    else await root.db.put('manualDecisions', {
-      key: member.key, memberKey: member.key, groupKey: member.groupKey,
-      decision, dryRun: true, decidedAt: new Date().toISOString(),
-      classificationAtDecision: classification.classification,
-      inactivityScoreAtDecision: classification.inactivityScore ?? null
-    });
+    if (decision === 'WOULD_REMOVE' && classification?.classification !== 'INACTIVE_CANDIDATE') throw new Error('Only a current inactivity candidate can be marked WOULD_REMOVE');
+    const previous = await root.db.get('manualDecisions', member.key);
+    const record = root.removalWorkflow.buildDecision(member, classification, previous, decision, note || previous?.note || '');
+    await root.db.put('manualDecisions', record);
+    const previousWorkflow = await root.db.get('removalWorkflows', member.key);
+    if (decision === 'WOULD_REMOVE' || previousWorkflow) await root.db.put('removalWorkflows', root.removalWorkflow.workflowForDecision(member, record, previousWorkflow));
     await loadReviewItems();
     if (reviewIndex >= reviewItems.length) reviewIndex = Math.max(0, reviewItems.length - 1);
     renderReviewCard();
+  }
+
+  async function removalQueueData() {
+    const state = root.scanner.state();
+    const groupKey = state.group?.id || state.group?.urlKey;
+    const [members, decisions, workflows, classifications, actions] = await Promise.all([
+      root.db.getAll('members'), root.db.getAll('manualDecisions'), root.db.getAll('removalWorkflows'),
+      root.db.getAll('classifications'), root.db.getAll('moderationActions')
+    ]);
+    return { groupKey, actions, queue: root.removalWorkflow.buildRemovalQueue(members, decisions, workflows, classifications, groupKey) };
+  }
+
+  async function showRemovalConfirmation(queueItem) {
+    const { member, decision, classification = {}, workflow = {} } = queueItem;
+    const activeWorkflow = workflow?.key ? workflow : ((member && await root.db.get('removalWorkflows', member.key)) || (member ? root.removalWorkflow.workflowForDecision(member, decision, null) : {}));
+    const actions = (await root.db.getAll('moderationActions')).filter((item) => item.memberKey === decision.memberKey);
+    const preflight = root.removalWorkflow.buildRemovalPreflight(member, decision, activeWorkflow, actions, classification);
+    const content = modal('Simulated removal confirmation — DRY RUN');
+    if (!member) {
+      content.append(element('p', { className: 'fbga-conflict', text: 'Member record not found. Simulation is blocked.' }));
+      return;
+    }
+    const opened = { ...activeWorkflow, key: member.key, memberKey: member.key, removalWorkflowState: preflight.allowedForSimulation ? root.removalWorkflow.STATES.OPEN : (preflight.blockingReasons.includes('IDENTITY_MISMATCH') ? root.removalWorkflow.STATES.IDENTITY_MISMATCH : root.removalWorkflow.STATES.CLASSIFICATION_CHANGED), updatedAt: new Date().toISOString(), safetyMode: root.removalWorkflow.SAFETY_MODE };
+    await root.db.put('removalWorkflows', opened);
+    content.append(
+      element('p', { className: 'fbga-safety', text: 'DRY RUN — NO FACEBOOK ACTION WILL OCCUR' }),
+      element('p', { text: 'You are reviewing a simulated removal. This version cannot remove anyone from Facebook.' }),
+      labelledValue('Member', member.displayName),
+      labelledValue('Joined', member.joinedText || member.joinDateRaw || member.joinDate),
+      labelledValue('Profile', member.profileUrl),
+      labelledValue('Current classification', humanClassification(preflight.currentClassification)),
+      labelledValue('Decision made', formatLocalDateTime(decision.decidedAt)),
+      labelledValue('Decision note', decision.note || 'None'),
+      labelledValue('Identity', preflight.identity.identityVerified ? 'Verified by group and member ID' : 'Could not be verified'),
+      labelledValue('Evidence changed', preflight.evidenceChanged ? 'Yes — review required' : 'No material change detected')
+    );
+    if (preflight.blockingReasons.length) {
+      content.append(element('p', { className: 'fbga-conflict', text: `Simulation blocked: ${preflight.blockingReasons.join(', ')}` }));
+      return;
+    }
+    const label = element('label', { className: 'fbga-confirm-label', text: `Type “${member.displayName}” to confirm` });
+    const input = element('input', { type: 'text' });
+    input.setAttribute('aria-label', `Type ${member.displayName} to confirm simulated removal`);
+    input.autocomplete = 'off';
+    const simulate = button('SIMULATE REMOVE MEMBER\nDRY RUN — NO FACEBOOK ACTION', async () => {
+      simulate.disabled = true;
+      const dialog = content.closest('.fbga-modal');
+      if (dialog) dialog.dataset.writing = 'true';
+      try {
+        const latestMember = await root.db.get('members', member.key);
+        const latestDecision = await root.db.get('manualDecisions', member.key);
+        const latestWorkflow = await root.db.get('removalWorkflows', member.key);
+        const latestClassification = await root.db.get('classifications', member.key) || classification;
+        const latestActions = (await root.db.getAll('moderationActions')).filter((item) => item.memberKey === member.key);
+        const latestPreflight = root.removalWorkflow.buildRemovalPreflight(latestMember, latestDecision, latestWorkflow, latestActions, latestClassification);
+        const result = root.removalWorkflow.simulateRemoveMember(latestPreflight, input.value, latestMember, latestDecision, latestWorkflow, new Date().toISOString(), chrome.runtime.getManifest().version);
+        await root.db.put('moderationActions', result.action);
+        await root.db.put('removalWorkflows', result.workflow);
+        content.replaceChildren(element('p', { className: 'fbga-success', text: 'SIMULATED COMPLETE — no Facebook action was taken.' }), labelledValue('Member', member.displayName), labelledValue('Action ID', result.action.actionId), button('Back to Removal Queue', showRemovalQueue, 'fbga-subtle'));
+      } catch (error) {
+        simulate.disabled = false;
+        content.append(element('p', { className: 'fbga-conflict', text: error.message }));
+      } finally {
+        if (dialog) dialog.dataset.writing = 'false';
+      }
+    }, 'fbga-simulate');
+    simulate.disabled = true;
+    input.addEventListener('input', () => { simulate.disabled = !root.removalWorkflow.confirmationMatches(input.value, member.displayName); });
+    label.append(input);
+    content.append(label, simulate);
+    input.focus();
+  }
+
+  async function showRemovalQueue() {
+    const content = modal('Removal Queue — DRY RUN');
+    const { queue, actions } = await removalQueueData();
+    content.append(element('p', { className: 'fbga-safety', text: 'This queue contains only human WOULD REMOVE decisions. No Facebook action has been taken.' }));
+    if (!queue.length) { content.append(element('p', { text: 'No members are marked for removal review.' })); return; }
+    const entries = queue.map((item) => ({ item, preflight: root.removalWorkflow.buildRemovalPreflight(item.member, item.decision, item.workflow || {}, actions, item.classification || {}) }));
+    const conflicts = entries.filter((entry) => entry.preflight.blockingReasons.length);
+    const controls = element('div', { className: 'fbga-review-filters' });
+    const list = element('div', { className: 'fbga-removal-list' });
+    const renderList = (onlyConflicts = false) => {
+      list.replaceChildren();
+      for (const { item, preflight } of (onlyConflicts ? conflicts : entries)) {
+        const card = element('article', { className: 'fbga-removal-row' });
+        card.append(
+          element('h3', { text: item.member?.displayName || item.decision.memberKey }),
+          labelledValue('Current classification', humanClassification(preflight.currentClassification)),
+          labelledValue('Decision', formatLocalDateTime(item.decision.decidedAt)),
+          labelledValue('Note', item.decision.note || 'None'),
+          labelledValue('Identity', preflight.identity.identityVerified ? 'Verified' : 'Review required'),
+          labelledValue('Workflow', item.workflow?.removalWorkflowState || root.removalWorkflow.STATES.READY)
+        );
+        if (preflight.blockingReasons.length) card.append(element('p', { className: 'fbga-conflict', text: `Conflict: ${preflight.blockingReasons.join(', ')}` }));
+        const rowActions = element('div', { className: 'fbga-review-actions' });
+        rowActions.append(button('Review Removal', () => showRemovalConfirmation(item)));
+        if (item.member) rowActions.append(button('Cancel / Skip', () => storeDecision({ member: item.member, classification: { ...(item.classification || {}), classification: preflight.currentClassification } }, 'SKIP', item.decision.note), 'fbga-subtle'));
+        if (item.member?.profileUrl) rowActions.append(button('Open Profile', () => window.open(item.member.profileUrl, '_blank', 'noopener'), 'fbga-subtle'));
+        card.append(rowActions); list.append(card);
+      }
+      if (!list.children.length) list.append(element('p', { text: 'No conflicts require review.' }));
+    };
+    controls.append(button(`All (${entries.length})`, () => renderList(false), 'fbga-subtle'), button(`Conflicts (${conflicts.length})`, () => renderList(true), 'fbga-subtle'));
+    content.append(controls, list);
+    renderList(false);
   }
 
   function labelledValue(label, value) {
@@ -362,11 +457,11 @@
     content.replaceChildren();
     const filterLabels = {
       INACTIVE_CANDIDATE: 'Inactive Candidates', UNKNOWN: 'Unknown', ACTIVE: 'Active', ERROR: 'Errors',
-      KEEP: 'Kept', WOULD_REMOVE: 'Would Remove'
+      KEEP: 'Kept', WOULD_REMOVE: 'Would Remove', SKIP: 'Skipped'
     };
     const filters = element('div', { className: 'fbga-review-filters' });
     for (const [key, label] of Object.entries(filterLabels)) {
-      const count = reviewAllItems.filter((candidate) => key === 'KEEP' || key === 'WOULD_REMOVE'
+      const count = reviewAllItems.filter((candidate) => key === 'KEEP' || key === 'WOULD_REMOVE' || key === 'SKIP'
         ? candidate.decision?.decision === key : candidate.classification.classification === key).length;
       const filterButton = button(`${label} (${count})`, () => { reviewFilter = key; reviewIndex = 0; applyReviewFilter(); renderReviewCard(); }, key === reviewFilter ? 'fbga-filter-active' : 'fbga-subtle');
       filterButton.setAttribute('aria-pressed', String(key === reviewFilter));
@@ -395,6 +490,7 @@
     selectControls.append(detailSelect, sortSelect);
     content.append(filters, selectControls);
     if (reviewModel?.counts?.AWAITING) content.append(element('p', { className: 'fbga-awaiting-summary', text: `${reviewModel.counts.AWAITING} eligible members have not been inspected yet.` }));
+    if (reviewModel) content.append(element('p', { className: 'fbga-progress', text: `Unreviewed: ${reviewModel.counts.unreviewed} · Keep: ${reviewModel.counts.kept} · Would Remove: ${reviewModel.counts.wouldRemove} · Skipped: ${reviewModel.counts.skipped} · Removal ready: ${reviewModel.counts.removalReady} · Conflicts: ${reviewModel.counts.conflicts} · Simulated complete: ${reviewModel.counts.simulatedComplete}` }));
     const renderedCandidateCount = reviewAllItems.filter((candidate) => candidate.classification.classification === 'INACTIVE_CANDIDATE').length;
     if (reviewModel?.counts?.canonicalCandidateCount !== renderedCandidateCount) {
       content.append(element('p', { className: 'fbga-error', text: `${reviewModel?.counts?.canonicalCandidateCount || 0} canonical candidates, ${renderedCandidateCount} rendered. Review data may be incomplete; see Diagnostics.` }));
@@ -481,24 +577,31 @@
     for (const itemEvidence of classification.evidence || []) list.append(element('li', { text: `${itemEvidence.description} (${itemEvidence.source})` }));
     if (!list.children.length) list.append(element('li', { text: plainReason }));
     card.append(technical);
+    const noteLabel = element('label', { className: 'fbga-confirm-label', text: 'Optional review note' });
+    const noteInput = element('textarea');
+    noteInput.value = decision?.note || '';
+    noteInput.rows = 2;
+    noteInput.setAttribute('aria-label', `Review note for ${member.displayName}`);
+    noteLabel.append(noteInput);
     const actions = element('div', { className: 'fbga-review-actions' });
-    actions.append(button('KEEP', () => storeDecision(item, 'KEEP')));
+    actions.append(button('KEEP', () => storeDecision(item, 'KEEP', noteInput.value)));
     if (classification.classification === 'INACTIVE_CANDIDATE') {
-      const simulate = button('WOULD REMOVE\nDRY RUN — NO FACEBOOK ACTION', () => storeDecision(item, 'WOULD_REMOVE'), 'fbga-simulate');
+      const simulate = button('WOULD REMOVE\nQUEUE FOR REVIEW ONLY', () => storeDecision(item, 'WOULD_REMOVE', noteInput.value), 'fbga-simulate');
       simulate.setAttribute('aria-label', 'Would remove. Dry run only. No Facebook action.');
       actions.append(simulate);
     }
     actions.append(
-      button('UNDECIDED', () => storeDecision(item, 'UNDECIDED'), 'fbga-subtle'),
+      button('SKIP', () => storeDecision(item, 'SKIP', noteInput.value), 'fbga-subtle'),
       button('NEXT', () => { reviewIndex += 1; renderReviewCard(); }, 'fbga-subtle'),
       button('OPEN FACEBOOK PROFILE', () => window.open(member.profileUrl, '_blank', 'noopener'), 'fbga-subtle')
     );
-    card.append(list, element('p', { className: 'fbga-dry-note', text: 'DRY RUN ONLY — review decisions remain local and never modify Facebook.' }), actions);
+    if (decision?.decision === 'WOULD_REMOVE') actions.append(button('REVIEW REMOVAL', () => showRemovalConfirmation({ member, decision, classification, workflow: null }), 'fbga-subtle'));
+    card.append(list, noteLabel, element('p', { className: 'fbga-dry-note', text: 'DRY RUN ONLY — review decisions remain local and never modify Facebook.' }), actions);
     content.append(element('p', { className: 'fbga-progress', text: `${filterLabels[reviewFilter]} — record ${reviewIndex + 1} of ${reviewItems.length}` }), card);
   }
 
   function applyReviewFilter() {
-    reviewItems = reviewAllItems.filter((item) => reviewFilter === 'KEEP' || reviewFilter === 'WOULD_REMOVE'
+    reviewItems = reviewAllItems.filter((item) => reviewFilter === 'KEEP' || reviewFilter === 'WOULD_REMOVE' || reviewFilter === 'SKIP'
       ? item.decision?.decision === reviewFilter : item.classification.classification === reviewFilter);
     reviewItems = reviewItems.filter((item) => {
       const assessment = item.classification.inactivityAssessment || item.member.activityRecon?.inactivityAssessment || {};
@@ -533,8 +636,8 @@
   async function loadReviewItems() {
     const state = root.scanner.state();
     const groupKey = state.group?.id || state.group?.urlKey;
-    const [members, classifications, decisions] = await Promise.all([root.db.getAll('members'), root.db.getAll('classifications'), root.db.getAll('manualDecisions')]);
-    reviewModel = root.reviewQueue.buildReviewModel(members, classifications, decisions, groupKey);
+    const [members, classifications, decisions, workflows, actions] = await Promise.all([root.db.getAll('members'), root.db.getAll('classifications'), root.db.getAll('manualDecisions'), root.db.getAll('removalWorkflows'), root.db.getAll('moderationActions')]);
+    reviewModel = root.reviewQueue.buildReviewModel(members, classifications, decisions, groupKey, workflows, actions);
     const classificationByKey = new Map(classifications.map((item) => [item.memberKey || item.key, item]));
     reviewAllItems = reviewModel.models.map((review) => {
       const member = members.find((item) => item.key === review.memberKey);
@@ -638,7 +741,7 @@
     });
     const startButton = button('Start / Resume Scan', async () => { await root.scanner.start(); await root.activityRecon.eligibleQueue(); }); startButton.setAttribute('data-action', 'start');
     const pauseButton = button('Pause', () => root.scanner.pause()); pauseButton.setAttribute('data-action', 'pause');
-    actions.append(discoverButton, startButton, pauseButton, button('Review Candidates', showReview), button('Export JSON', exportJson), button('Diagnostics', showDiagnostics));
+    actions.append(discoverButton, startButton, pauseButton, button('Review Candidates', showReview), button('Removal Queue', showRemovalQueue), button('Export JSON', exportJson), button('Diagnostics', showDiagnostics));
     statusNode = body.querySelector('.fbga-status');
     panel.append(header, body);
     document.documentElement.append(panel);
@@ -703,5 +806,5 @@
     reviewSort = 'LONGEST_INACTIVE';
     setStatus('Audit data cleared. Ready for a fresh discovery run.');
   }
-  root.ui = { mount, mountInspection, toggle, update, updateInspection, setStatus, simulateRemovalDecision, resetLocalState };
+  root.ui = { mount, mountInspection, toggle, update, updateInspection, setStatus, showRemovalQueue, resetLocalState };
 })();

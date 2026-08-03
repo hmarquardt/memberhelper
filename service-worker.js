@@ -1,16 +1,18 @@
 'use strict';
 
 const DB_NAME = 'facebook-group-member-audit';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORES = [
   { name: 'members', keyPath: 'key' },
   { name: 'scanRuns', keyPath: 'id' },
   { name: 'classifications', keyPath: 'key' },
   { name: 'manualDecisions', keyPath: 'key' },
+  { name: 'removalWorkflows', keyPath: 'key' },
+  { name: 'moderationActions', keyPath: 'actionId' },
   { name: 'diagnostics', keyPath: 'id', autoIncrement: true },
   { name: 'settings', keyPath: 'key' }
 ];
-const AUDIT_STORES = ['members', 'scanRuns', 'classifications', 'manualDecisions', 'diagnostics'];
+const AUDIT_STORES = ['members', 'scanRuns', 'classifications', 'manualDecisions', 'removalWorkflows', 'moderationActions', 'diagnostics'];
 let auditResetPromise = null;
 
 function openDatabase() {

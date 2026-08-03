@@ -57,11 +57,13 @@
   document.getElementById('remove-mocks').addEventListener('click', async () => {
     const members = (await db.getAll('members')).filter((item) => item.sourceMechanism === 'mock_test_data');
     const keys = new Set(members.map((item) => item.key));
-    const [classifications, decisions] = await Promise.all([db.getAll('classifications'), db.getAll('manualDecisions')]);
+    const [classifications, decisions, workflows, actions] = await Promise.all([db.getAll('classifications'), db.getAll('manualDecisions'), db.getAll('removalWorkflows'), db.getAll('moderationActions')]);
     await Promise.all([
       ...members.map((item) => db.delete('members', item.key)),
       ...classifications.filter((item) => keys.has(item.memberKey || item.key)).map((item) => db.delete('classifications', item.key)),
-      ...decisions.filter((item) => keys.has(item.memberKey)).map((item) => db.delete('manualDecisions', item.key))
+      ...decisions.filter((item) => keys.has(item.memberKey)).map((item) => db.delete('manualDecisions', item.key)),
+      ...workflows.filter((item) => keys.has(item.memberKey)).map((item) => db.delete('removalWorkflows', item.key)),
+      ...actions.filter((item) => keys.has(item.memberKey)).map((item) => db.delete('moderationActions', item.actionId))
     ]);
     status.textContent = `Removed ${members.length} synthetic member records and their local results. Facebook was not contacted.`;
   });

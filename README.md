@@ -168,6 +168,14 @@ Reassessment also includes completed ACTIVE records whose summary evidence lacks
 
 Since v1.6.5, review membership is rebuilt from the complete persisted `members` store for the current group and joined to `manualDecisions`. It is independent of the current scan run, batch, historical classification snapshot, and any transient review queue. A canonical eligible member whose current `activityReconState` is `INACTIVE_CANDIDATE` appears in Candidates even when optional assessment fields are missing; awaiting members are shown only in the separate “eligible members have not been inspected yet” summary, never in Unknown. Unknown includes only explicit `UNKNOWN_ACTIVITY` (or a compatible historical equivalent). The same normalized review model supplies tab counts and rows, and persisted-versus-rendered mismatches are surfaced in diagnostics instead of an unexplained empty state. v1.6.5.1 presents plain-language evidence by default, with routes, reason codes, raw timestamps, scores, and schema metadata behind a collapsed **Technical details** disclosure. Manual decisions remain separate local metadata, so KEEP or WOULD REMOVE never overwrites classifier output.
 
+## Human Review and Removal Workflow
+
+v1.7.0 builds the complete human decision-to-removal workflow as a local simulation. **It cannot remove members from Facebook.** An automatic `INACTIVE_CANDIDATE` classification only makes a member eligible for review. A moderator must separately select KEEP, WOULD REMOVE, or SKIP; only WOULD REMOVE enters the Removal Queue. The decision stores a bounded evidence and identity snapshot without changing `activityReconState`.
+
+The Removal Queue performs a fresh local preflight before confirmation. It verifies `groupKey + memberId`, compares the current classification/evidence with the decision snapshot, blocks ACTIVE/UNKNOWN/ERROR/noneligible/missing members, detects stale reviews and prior successful simulations, and requires the moderator to type the member's full display name. The final button is explicitly **SIMULATE REMOVE MEMBER — DRY RUN**. It only writes a `SIMULATED_REMOVE_MEMBER` audit entry and advances a local workflow state; it has no Facebook DOM, request, or GraphQL access.
+
+Workflow state is separate from both classification and the human decision. States cover ready/open confirmation, simulated completion/failure, cancellation, stale review, identity mismatch, and classification change. Changing WOULD REMOVE to KEEP or SKIP cancels current execution eligibility but preserves decision history and any prior action log. A completed simulation is idempotent unless a future explicit retry mechanism is added.
+
 ## Queue behavior
 
 **Start Recon Queue** uses the configured batch size, waits conservatively between members, and reuses the same tab. Batch size limits how many newly processed members complete before that queue stops; concurrency remains exactly one. **All eligible** is stored as the durable `"all"` sentinel and snapshots the keys of currently awaiting eligible members when the queue starts. Completed members are excluded. Members discovered later wait for the next queue start. **Pause**, **Resume**, **Open Current Member**, and **Skip Current** operate on the saved session and continue with the next unprocessed member. Changing the setting affects the next queue start, not an already-running batch.
@@ -291,7 +299,9 @@ All audit state is stored locally in the extension's IndexedDB database, `facebo
 - `members` — discovered identity/profile fields, join evidence, eligibility fields, activity surfaces, and latest inspection state.
 - `scanRuns` — discovery/scan records and durable activity-recon sessions, including queue and inspection-tab state.
 - `classifications` — automatic eligibility/activity classifications, evidence, score components, and coverage records.
-- `manualDecisions` — separate `KEEP`, `WOULD_REMOVE`, or `UNDECIDED` decisions and later conflict warnings.
+- `manualDecisions` — separate `KEEP`, `WOULD_REMOVE`, `SKIP`, or `UNDECIDED` decisions, bounded decision history/evidence snapshots, notes, and later conflict warnings.
+- `removalWorkflows` — current local confirmation/simulation workflow state and identity snapshot for each reviewed member.
+- `moderationActions` — immutable-style simulated moderation attempts and outcomes; v1.7.0 records only `SIMULATED_REMOVE_MEMBER` with `DRY_RUN_ONLY` safety mode.
 - `diagnostics` — sanitized initialization, parsing, activity recon, reassessment, and error records.
 - `settings` — membership grace period, inactivity recency days, pacing, failure limit, batch size, inspection-tab behavior, test mode, and reset timestamp.
 
@@ -299,13 +309,13 @@ No audit record leaves Chrome unless the administrator explicitly chooses **Expo
 
 ### JSON export
 
-The downloaded JSON contains extension/version and DRY RUN metadata, group identifier/name, export timestamp, settings, aggregate totals, member records, automatic classifications and evidence, manual decisions, and relevant scan runs. It intentionally excludes cookies, credentials, tokens, authentication headers, and raw Facebook response payloads. Exports are intended for private offline review or downstream analysis and can contain member names/profile URLs; do not commit or share them casually.
+The downloaded JSON contains extension/version and DRY RUN metadata, group identifier/name, export timestamp, settings, aggregate totals, member records, automatic classifications and evidence, manual decisions, removal workflow state, simulated moderation action history, and relevant scan runs. The backward-compatible top-level sections remain, with the same decision/workflow/action arrays also grouped under `review`. It intentionally excludes cookies, credentials, tokens, authentication headers, request payloads, and raw Facebook response payloads. Exports are intended for private offline review or downstream analysis and can contain member names/profile URLs; do not commit or share them casually.
 
 ## Clear local audit data
 
 Use **Diagnostics → CLEAR ALL AUDIT DATA** or open the extension Settings page and use the red **CLEAR ALL AUDIT DATA** control. A confirmation asks: “Clear all locally stored member audit data? This cannot be undone. Facebook data will not be changed.”
 
-The reset pauses active extension scans/recon, closes the extension-created inspection tab, and atomically clears `members`, `scanRuns`, `classifications`, `manualDecisions`, and `diagnostics`. Those stores contain eligibility results, evidence, inspection results, sessions, queues, and cached audit metadata. The `settings` store is preserved, with `lastAuditResetAt` added for diagnostics. Facebook cookies, storage, login state, members, and group data are never touched.
+The reset pauses active extension scans/recon, closes the extension-created inspection tab, and atomically clears `members`, `scanRuns`, `classifications`, `manualDecisions`, `removalWorkflows`, `moderationActions`, and `diagnostics`. Those stores contain eligibility results, evidence, inspection results, sessions, queues, simulated moderation history, and cached audit metadata. The `settings` store is preserved, with `lastAuditResetAt` added for diagnostics. Facebook cookies, storage, login state, members, and group data are never touched.
 
 After success, the control panel displays **Audit data cleared. Ready for a fresh discovery run.** All audit and recon counters return to zero.
 
@@ -374,6 +384,7 @@ This is an unpacked Manifest V3 extension restricted to Facebook Group pages. `m
 - `activity-recon.js` — resumable queue/session controller, single-tab worker, safe Posts/Comments activation, route traversal, Stage 1/Stage 2 evidence persistence, and stored-UNKNOWN reassessment.
 - `scanner.js` — same-row member discovery, eligibility queue preparation, persistence/resume, counters, pacing/pauses, canonical subroute cleanup, and mock data.
 - `review-queue.js` — pure canonical review-model normalization from current-group members, classification states, and manual decisions; it is independent of scan-run membership and historical schema details.
+- `removal-workflow.js` — pure DRY-RUN decision snapshots, identity verification, conflict/staleness preflight, typed-name confirmation, removal queue normalization, and simulated action-record construction; it has no Facebook or Chrome API access.
 - `ui.js`, `ui.css` — control and inspection panels, coverage badges, review dashboard, JSON export, diagnostics, and local decision simulation.
 - `content.js` — route-aware initialization, SPA observation, bridge readiness, and service-worker message handling.
 - `options.html`, `options.js`, `options.css` — local settings and mock cleanup.
@@ -422,6 +433,7 @@ The regression suites can be opened directly in Chrome:
 - `tests/live-text-fallback-tests.html` — v1.6.4.4 provenance gating for headings, relevant text, section text, and semantic-control fallback candidates.
 - `tests/unresolved-authorship-fixtures.js` — v1.6.4.5 unresolved text-only authorship, classification precedence, and targeted-revisit fixtures.
 - `tests/review-queue-tests.html` — v1.6.5.2 browser-visible Review Queue population, schema compatibility, decision persistence, group isolation, count separation, modal contrast, plain-language presentation, and rendered Technical details visibility fixture.
+- `tests/removal-workflow-tests.html` — v1.7.0 browser-visible Candidate → WOULD REMOVE → confirmation → simulated-complete workflow and 25 local safety/state regressions.
 
 They can also run under Node by defining a Facebook-like `location`, loading `facebook-rules.js` and `classifier.js`, then requiring the applicable fixture and calling its exported `run()` method. The fixtures are synthetic and anonymized.
 
@@ -451,6 +463,7 @@ This repository had no Git commits before the v1.5.1 initial commit. The earlier
 - **v1.6.5** — repaired the Review Queue to reconstruct Candidates, Unknown, Active, and Errors from canonical current-group members plus manual decisions, independent of scan runs and historical schema snapshots; added normalized review-model diagnostics and mismatch-safe empty states.
 - **v1.6.5.1** — corrected Unknown/Awaiting count separation, added count/list invariants, improved modal contrast and accessibility, and moved technical review metadata behind a collapsed disclosure with human-readable evidence and inspection times.
 - **v1.6.5.2** — corrected the browser fixture to test rendered visibility and disclosure containment rather than incorrectly treating DOM text presence in a closed `<details>` as visible.
+- **v1.7.0** — added the DRY-RUN-only removal workflow foundation: decision/evidence snapshots, identity and stale-review preflight, typed-name confirmation, dedicated queue/workflow/action stores, idempotent simulation logging, cancellation/history, export/reset support, and browser-visible fixtures. No Facebook removal implementation was added.
 
 ## Known limitations
 
@@ -468,4 +481,4 @@ This repository had no Git commits before the v1.5.1 initial commit. The earlier
 
 ## Safety invariant
 
-`simulateRemovalDecision(member, classification)` writes only to the `manualDecisions` IndexedDB store after confirming a current eligible `INACTIVE_CANDIDATE`. There is deliberately no corresponding Facebook removal function, no destructive selector clicking, no GraphQL mutation, no Facebook API client, and no code that submits Facebook moderation dialogs or forms.
+**DRY RUN ONLY. No Facebook member removal is implemented in v1.7.0.** `simulateRemoveMember(...)` is a pure/local audit-record constructor guarded by `DRY_RUN_ONLY`; the UI persists its simulated result to IndexedDB. There is deliberately no Facebook removal function, destructive selector clicking, GraphQL mutation, Facebook API client, or code that submits Facebook moderation dialogs or forms.
