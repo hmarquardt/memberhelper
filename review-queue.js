@@ -73,12 +73,53 @@
     };
   }
 
+  // Canonical terminal removal/absence state for queue-building logic. A
+  // non-null result means the member is NO LONGER an executable removal
+  // candidate. The member record's durable membershipStatus/removalStatus is
+  // authoritative; workflow state and terminal moderation actions are
+  // correlated fallbacks for records reconciled before those fields existed.
+  const TERMINAL_REMOVAL_STATES = new Set(['REAL_REMOVE_CONFIRMED', 'MEMBER_ALREADY_ABSENT']);
+  function terminalRemovalOutcome(member = {}, workflow = null, actions = []) {
+    const memberState = member.membershipStatus === 'REMOVED' ? 'REAL_REMOVE_CONFIRMED'
+      : member.membershipStatus === 'ABSENT' ? 'MEMBER_ALREADY_ABSENT' : null;
+    const workflowState = TERMINAL_REMOVAL_STATES.has(workflow?.removalWorkflowState) ? workflow.removalWorkflowState : null;
+    const terminalActions = (Array.isArray(actions) ? actions : [])
+      .filter((action) => TERMINAL_REMOVAL_STATES.has(action?.result))
+      .sort((a, b) => String(b.completedAt || b.startedAt || '').localeCompare(String(a.completedAt || a.startedAt || '')));
+    const actionState = terminalActions[0]?.result || null;
+    const state = memberState || workflowState || actionState;
+    if (!state) return null;
+    return {
+      state,
+      membershipStatus: member.membershipStatus || (state === 'REAL_REMOVE_CONFIRMED' ? 'REMOVED' : 'ABSENT'),
+      removedAt: member.removedAt || workflow?.removedAt || terminalActions[0]?.completedAt || null,
+      removalConfirmationSource: member.removalConfirmationSource || workflow?.removalConfirmationSource || terminalActions[0]?.confirmationSource || null,
+      removedByActionId: member.removedByActionId || workflow?.lastActionId || terminalActions[0]?.actionId || null,
+      reconciledFrom: memberState ? 'MEMBER_RECORD' : workflowState ? 'WORKFLOW_STATE' : 'MODERATION_ACTION'
+    };
+  }
+
   function buildReviewModel(members = [], classifications = [], decisions = [], groupKey, workflows = [], actions = []) {
     const currentMembers = members.filter((member) => member.groupKey === groupKey);
     const classificationByKey = new Map(classifications.map((item) => [item.memberKey || item.key, item]));
     const workflowByKey = new Map(workflows.map((item) => [item.memberKey || item.key, item]));
-    const models = currentMembers.map((member) => ({ ...normalizeMemberForReview(member, classificationByKey.get(member.key) || {}, findDecision(member, decisions)), removalWorkflow: workflowByKey.get(member.key) || null }));
+    const actionsByKey = new Map();
+    for (const action of actions) {
+      const key = action.memberKey || action.key;
+      if (!key) continue;
+      if (!actionsByKey.has(key)) actionsByKey.set(key, []);
+      actionsByKey.get(key).push(action);
+    }
+    const models = currentMembers.map((member) => {
+      const workflow = workflowByKey.get(member.key) || null;
+      return {
+        ...normalizeMemberForReview(member, classificationByKey.get(member.key) || {}, findDecision(member, decisions)),
+        removalWorkflow: workflow,
+        removedOutcome: terminalRemovalOutcome(member, workflow, actionsByKey.get(member.key) || [])
+      };
+    });
     const counts = models.reduce((result, item) => {
+      if (item.removedOutcome) { result.removed += 1; return result; }
       result[item.normalizedClassification] = (result[item.normalizedClassification] || 0) + 1;
       if (item.manualDecision === 'KEEP') result.kept += 1;
       if (item.manualDecision === 'WOULD_REMOVE') result.wouldRemove += 1;
@@ -87,7 +128,7 @@
       if (['STALE_REVIEW', 'IDENTITY_MISMATCH', 'CLASSIFICATION_CHANGED'].includes(item.removalWorkflow?.removalWorkflowState) || item.conflict) result.conflicts += 1;
       if (item.manualDecision === 'SKIP' || item.manualDecision === 'UNDECIDED') result.unreviewed += item.manualDecision === 'UNDECIDED' ? 1 : 0;
       return result;
-    }, { ACTIVE: 0, INACTIVE_CANDIDATE: 0, UNKNOWN: 0, ERROR: 0, AWAITING: 0, kept: 0, wouldRemove: 0, skipped: 0, removalReady: 0, conflicts: 0, unreviewed: 0 });
+    }, { ACTIVE: 0, INACTIVE_CANDIDATE: 0, UNKNOWN: 0, ERROR: 0, AWAITING: 0, kept: 0, wouldRemove: 0, skipped: 0, removalReady: 0, conflicts: 0, unreviewed: 0, removed: 0 });
     counts.simulatedComplete = actions.filter((item) => item.groupKey === groupKey && item.result === 'SIMULATED_SUCCESS').length;
     counts.persistedMembersRead = currentMembers.length;
     counts.canonicalCandidateCount = counts.INACTIVE_CANDIDATE;
@@ -97,5 +138,5 @@
     return { models, counts, builtAt: new Date().toISOString(), groupKey };
   }
 
-  root.reviewQueue = { normalizedClassification, findDecision, normalizeMemberForReview, buildReviewModel };
+  root.reviewQueue = { normalizedClassification, findDecision, normalizeMemberForReview, terminalRemovalOutcome, TERMINAL_REMOVAL_STATES, buildReviewModel };
 })();

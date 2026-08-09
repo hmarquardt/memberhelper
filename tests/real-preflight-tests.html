@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Real Preflight Integration Fixtures</title>
+  <style>body{font:15px/1.45 system-ui,sans-serif;margin:2rem;color:#17202a}.pass{color:#087f23}.fail{color:#b42318}.fixture{max-width:720px;border:1px solid #aab3be;border-radius:8px;padding:1rem}.status{font-weight:700}li{margin:.35rem 0}</style>
+</head>
+<body>
+  <h1>v1.7.2.1 Shared Real Preflight and Membership Presence</h1>
+  <p>This fixture uses synthetic DOM only and never navigates to Facebook.</p>
+  <section class="fixture" aria-label="Synthetic member page">
+    <a href="https://www.facebook.com/groups/g/user/m/">Jane Example</a>
+    <div role="button" tabindex="0" aria-label="Profile settings see more options" aria-haspopup="menu" aria-expanded="false" data-trigger></div>
+    <div role="menu" hidden data-menu><button role="menuitem">Remove member</button><button role="menuitem">Remove and ban</button></div>
+    <p class="status" data-progress>Opening member page…</p>
+    <p>Neutral menu clicks: <span data-neutral>0</span> · Destructive clicks: <span data-destructive>0</span></p>
+  </section>
+  <h2 id="summary">Running fixtures…</h2><p id="error" class="fail" role="alert"></p><ol id="results"></ol>
+  <script>globalThis.MemberAudit={reviewQueue:{normalizedClassification:(m,c)=>c?.classification||m?.activityReconState||'AWAITING'}};</script>
+  <script src="../facebook-rules.js"></script><script src="../removal-workflow.js"></script><script src="../real-removal.js"></script><script src="../real-removal-focus.js"></script><script src="../removal-control-diagnostic.js"></script><script src="../real-removal-dom.js"></script><script src="../removal-control-diagnostic-dom.js"></script><script src="real-preflight-integration-fixtures.js"></script>
+  <script>
+    (async()=>{
+      const original=MemberAudit.facebookRules.groupScopedMemberRouteInfo;
+      MemberAudit.facebookRules.groupScopedMemberRouteInfo=(value)=>String(value).includes('/groups/g/user/m/')?{groupKey:'g',memberKey:'m'}:(String(value).startsWith('file:')?{groupKey:'g',memberKey:'m'}:original(value));
+      const trigger=document.querySelector('[data-trigger]'),menu=document.querySelector('[data-menu]');let neutral=0,destructive=0;
+      trigger.addEventListener('click',()=>{neutral+=1;trigger.setAttribute('aria-expanded','true');menu.hidden=false;document.querySelector('[data-neutral]').textContent=neutral});
+      menu.addEventListener('click',()=>{destructive+=1;document.querySelector('[data-destructive]').textContent=destructive});
+      const stages=[];
+      const surface=await MemberAudit.removalControlDiagnosticDom.discoverMemberRemovalSurface({member:{key:'g::m',memberId:'m',groupKey:'g',displayName:'Jane Example'},onStage:async(stage)=>{stages.push(stage);document.querySelector('[data-progress]').textContent=({TRIGGER_DISCOVERY:'Finding member actions…',MENU_OPENING:'Opening member actions…',MENU_VERIFICATION:'Verifying member-actions menu…',REMOVE_CONTROL_DISCOVERY:'Inspecting removal controls…'})[stage]}});
+      const membershipPresence=MemberAudit.realRemoval.evaluateLiveMembershipPresence({identity:{expectedGroupKey:'g',expectedMemberId:'m',observedGroupKey:'g',observedMemberId:'m',facebookIdentityVerified:true},menuContext:{verified:surface.menuDetection?.menuOpened===true},selectedRemovalControl:surface.selectedCandidate});
+      const local={allowed:true,blockingReasons:[],expectedIdentity:{expectedGroupKey:'g',expectedMemberId:'m'},observedIdentity:{groupKey:'g',memberId:'m'},facebookIdentityVerified:true,membershipPresence};
+      const preflight=MemberAudit.realRemoval.buildLivePreflightResult({localPreflight:local,discovery:surface,preflightId:'browser-p',member:{key:'g::m',memberId:'m',groupKey:'g'}});
+      const preflightNeutralClicks=neutral;
+      menu.hidden=true;trigger.setAttribute('aria-expanded','false');
+      const actionSurface=await MemberAudit.removalControlDiagnosticDom.discoverMemberRemovalSurface({member:{key:'g::m',memberId:'m',groupKey:'g',displayName:'Jane Example'},neutralMenuClickCount:0});
+      document.querySelector('[data-progress]').textContent=preflight.allowed?'REAL REMOVAL PREFLIGHT PASSED':'REAL REMOVAL PREFLIGHT FAILED';
+      const browser=[
+        ['Diagnostic and real preflight use the exported shared discovery function',typeof MemberAudit.removalControlDiagnosticDom.discoverMemberRemovalSurface==='function'],
+        ['Profile settings trigger selected',surface.triggerDiscovery?.selectedCandidate?.neutralIntent==='PROFILE_SETTINGS_MORE_OPTIONS'],
+        ['Exactly one neutral menu click during preflight',preflightNeutralClicks===1&&surface.neutralMenuClickCount===1],
+        ['New member-actions menu verified',surface.menuDetection?.menuOpened===true],
+        ['Safe Remove member control selected',preflight.selectedRemovalControlLabel==='Remove member'],
+        ['Current membership verified from safe member-management control',preflight.membershipPresence?.strongestEvidence==='LIVE_MEMBER_REMOVAL_CONTROL'],
+        ['Progress traversed all live discovery stages',['TRIGGER_DISCOVERY','MENU_OPENING','MENU_VERIFICATION','REMOVE_CONTROL_DISCOVERY'].every(x=>stages.includes(x))],
+        ['Preflight is ready for guarded action',preflight.result==='REAL_PREFLIGHT_READY_FOR_CONFIRMATION'],
+        ['Preflight performed zero destructive clicks',destructive===0&&preflight.destructiveClickCount===0],
+        ['Action-time revalidation safely reopens a closed menu',actionSurface.result==='DIAGNOSTIC_SAFE_REMOVE_CONTROL_FOUND'&&actionSurface.neutralMenuClickCount===1],
+        ['Action-time revalidation performs zero destructive clicks',actionSurface.destructiveClickCount===0&&!actionSurface.destructiveClickAttempted],
+        ['Visible success result rendered',document.querySelector('[data-progress]').textContent==='REAL REMOVAL PREFLIGHT PASSED']
+      ];
+      const node=MemberAuditRealPreflightIntegrationFixtures.run();const results=[...node.results,...browser.map(([name,passed])=>({name,passed,failure:passed?null:'Expected browser preflight assertion failed.'}))];
+      const count=results.filter(x=>x.passed).length,summary=document.getElementById('summary');summary.textContent=`${count}/${results.length} passed — ${count===results.length?'PASS':'FAIL'}`;summary.className=count===results.length?'pass':'fail';
+      for(const result of results){const li=document.createElement('li');li.className=result.passed?'pass':'fail';li.textContent=`${result.passed?'PASS':'FAIL'} — ${result.name}${result.failure?`: ${result.failure}`:''}`;document.getElementById('results').append(li)}
+    })().catch(error=>{document.getElementById('error').textContent=`Fixture error: ${error.stack||error.message}`;document.getElementById('summary').textContent='Fixture failed to load — FAIL';document.getElementById('summary').className='fail'});
+  </script>
+</body></html>

@@ -16,6 +16,11 @@
   const normalizeConfirmationName = (value) => String(value || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
   const confirmationMatches = (typed, expected) => Boolean(normalizeConfirmationName(expected) && normalizeConfirmationName(typed) === normalizeConfirmationName(expected));
   const currentClassification = (member, classification = {}) => root.reviewQueue?.normalizedClassification(member || {}, classification) || classification.classification || 'AWAITING';
+  function reviewShortcutAction({ key = '', tagName = '', contentEditable = false } = {}) {
+    if (contentEditable || ['INPUT','TEXTAREA','SELECT'].includes(String(tagName).toUpperCase())) return null;
+    return ({ k:'KEEP', r:'REMOVE', s:'SKIP', n:'NEXT', o:'OPEN_PROFILE' })[String(key).toLocaleLowerCase()] || null;
+  }
+  const shouldAdvanceAfterAction = (result, enabled = true) => enabled === true && ['REAL_REMOVE_CONFIRMED','MEMBER_ALREADY_ABSENT'].includes(result);
 
   function evidenceSnapshot(member = {}, classification = {}) {
     const assessment = classification.inactivityAssessment || member.activityRecon?.inactivityAssessment || {};
@@ -131,11 +136,23 @@
     return { action, workflow: { ...workflow, removalWorkflowState: STATES.COMPLETE, lastActionId: actionId, completedAt, updatedAt: completedAt, safetyMode: SAFETY_MODE } };
   }
 
-  function buildRemovalQueue(members = [], decisions = [], workflows = [], classifications = [], groupKey) {
+  function buildRemovalQueue(members = [], decisions = [], workflows = [], classifications = [], groupKey, actions = []) {
     const membersByKey = new Map(members.filter((item) => item.groupKey === groupKey).map((item) => [item.key, item]));
     const workflowByKey = new Map(workflows.map((item) => [item.memberKey || item.key, item]));
     const classificationByKey = new Map(classifications.map((item) => [item.memberKey || item.key, item]));
-    return decisions.filter((item) => item.groupKey === groupKey && item.decision === 'WOULD_REMOVE').map((decision) => {
+    const actionsByKey = new Map();
+    for (const action of actions || []) {
+      const key = action.memberKey || action.key;
+      if (!key) continue;
+      if (!actionsByKey.has(key)) actionsByKey.set(key, []);
+      actionsByKey.get(key).push(action);
+    }
+    const terminalOutcome = root.reviewQueue?.terminalRemovalOutcome || null;
+    return decisions.filter((item) => item.groupKey === groupKey && item.decision === 'WOULD_REMOVE').filter((decision) => {
+      if (!terminalOutcome) return true;
+      const key = decision.memberKey || decision.key;
+      return terminalOutcome(membersByKey.get(key) || {}, workflowByKey.get(key) || null, actionsByKey.get(key) || []) === null;
+    }).map((decision) => {
       const member = membersByKey.get(decision.memberKey || decision.key) || null;
       const workflow = workflowByKey.get(decision.memberKey || decision.key) || null;
       return { member, decision, workflow, classification: classificationByKey.get(decision.memberKey || decision.key) || null };
@@ -146,9 +163,12 @@
     return {
       decisions: payload.review?.decisions || payload.manualDecisions || [],
       removalWorkflow: payload.review?.removalWorkflow || payload.removalWorkflow || [],
-      moderationActions: payload.review?.moderationActions || payload.moderationActions || []
+      moderationActions: payload.review?.moderationActions || payload.moderationActions || [],
+      removalControlDiagnostics: payload.review?.removalControlDiagnostics || payload.removalControlDiagnostics || [],
+      realRemovalPreflights: payload.review?.realRemovalPreflights || payload.realRemovalPreflights || [],
+      realRemovalSessions: payload.review?.realRemovalSessions || payload.realRemovalSessions || []
     };
   }
 
-  root.removalWorkflow = { SAFETY_MODE, STATES, normalizeConfirmationName, confirmationMatches, currentClassification, evidenceSnapshot, meaningfulEvidenceChanged, identityFor, verifyIdentity, buildDecision, workflowForDecision, buildRemovalPreflight, simulateRemoveMember, buildRemovalQueue, normalizeExportReview };
+  root.removalWorkflow = { SAFETY_MODE, STATES, normalizeConfirmationName, confirmationMatches, currentClassification, reviewShortcutAction, shouldAdvanceAfterAction, evidenceSnapshot, meaningfulEvidenceChanged, identityFor, verifyIdentity, buildDecision, workflowForDecision, buildRemovalPreflight, simulateRemoveMember, buildRemovalQueue, normalizeExportReview };
 })();

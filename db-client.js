@@ -31,6 +31,8 @@
         inspectionTabBehavior: 'background',
         maxConsecutiveFailures: 3,
         testMode: false,
+        realRemovalEnabled: false,
+        realRemovalAcknowledgedVersion: null,
         updatedAt: null
       };
       const stored = await request('get', 'settings', { key: 'global' });
@@ -41,6 +43,10 @@
       return {
         ...defaults,
         ...(stored || {}),
+        // Explicit legacy true migrates to the durable moderator preference.
+        // The acknowledgement version remains informational only.
+        realRemovalEnabled: stored?.realRemovalEnabled === true,
+        realRemovalAcknowledgedVersion: stored?.realRemovalAcknowledgedVersion || null,
         gracePeriodMonths: Number.isInteger(months) && months >= 0 && months <= 120 ? months : 6,
         inactivityRecencyDays: [90, 120, 180, 270, 365].includes(recencyDays) ? recencyDays : 180,
         reconBatchSize: batchSize === 'all' || [1, 5, 10, 25, 50, 100].includes(batchSize) ? batchSize : 1,

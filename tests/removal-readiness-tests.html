@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Auto-Preflight Trigger Readiness Fixtures</title>
+  <style>body{font:15px/1.45 system-ui,sans-serif;margin:2rem;color:#17202a}.pass{color:#087f23}.fail{color:#b42318}li{margin:.4rem 0}.fixture{max-width:720px;padding:1rem;border:1px solid #aab3be;border-radius:8px;background:#f8fafc}</style>
+</head>
+<body>
+  <h1>v1.7.2.1 Delayed Member-Page Readiness</h1>
+  <p>Synthetic DOM only. This fixture never loads or navigates to Facebook.</p>
+  <section class="fixture">
+    <button type="button" id="remove">REMOVE</button>
+    <p id="progress" aria-live="polite">Waiting to start…</p>
+    <div id="member-page"></div>
+    <p id="clicks">Neutral menu clicks: 0 · Destructive clicks: 0</p>
+  </section>
+  <h2 id="summary">Running fixtures…</h2>
+  <p id="error" class="fail" role="alert"></p>
+  <ol id="results"></ol>
+  <script>addEventListener('error',event=>{document.getElementById('error').textContent=`Fixture error: ${event.error?.message||event.message}`})</script>
+  <script>globalThis.MemberAudit={reviewQueue:{normalizedClassification:()=>"INACTIVE_CANDIDATE"}};</script>
+  <script src="../facebook-rules.js"></script>
+  <script src="../removal-workflow.js"></script>
+  <script src="../real-removal-session.js"></script>
+  <script src="../real-removal.js"></script>
+  <script src="../real-removal-focus.js"></script>
+  <script src="../removal-control-diagnostic.js"></script>
+  <script src="../real-removal-dom.js"></script>
+  <script src="../removal-control-diagnostic-dom.js"></script>
+  <script>
+    (async()=>{
+      try{
+        const member={key:'safe-group::member-1',memberId:'member-1',groupKey:'safe-group',displayName:'Jane Example'};
+        const originalRoute=MemberAudit.facebookRules.groupScopedMemberRouteInfo;
+        MemberAudit.facebookRules.groupScopedMemberRouteInfo=(value)=>String(value).startsWith('file:')?{groupKey:'safe-group',memberKey:'member-1'}:originalRoute(value);
+        const page=document.getElementById('member-page'),progress=document.getElementById('progress');
+        let bridgeReady=false,neutralClicks=0,destructiveClicks=0,triggerRenderedAt=null;
+        setTimeout(()=>{bridgeReady=true},250);
+        setTimeout(()=>{page.innerHTML='<h1>Jane Example</h1><a href="https://www.facebook.com/groups/safe-group/user/member-1/">Jane Example</a><div role="tab">Group posts</div><div role="tab">Jane Example\'s contributions</div>'},500);
+        setTimeout(()=>{
+          const trigger=document.createElement('button');trigger.type='button';trigger.setAttribute('aria-label','Profile settings see more options');trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded','false');
+          trigger.addEventListener('click',()=>{neutralClicks+=1;trigger.setAttribute('aria-expanded','true');const menu=document.createElement('div');menu.setAttribute('role','menu');menu.innerHTML='<button type="button" role="menuitem">Remove member</button><button type="button" role="menuitem">Remove and ban</button>';menu.querySelector('[role="menuitem"]').addEventListener('click',()=>{destructiveClicks+=1});page.append(menu);document.getElementById('clicks').textContent=`Neutral menu clicks: ${neutralClicks} · Destructive clicks: ${destructiveClicks}`});
+          triggerRenderedAt=new Date().toISOString();page.append(trigger);
+        },800);
+        const stageMessages={REAL_PREFLIGHT_WAITING_FOR_ROUTE:'Opening member…',REAL_PREFLIGHT_WAITING_FOR_CONTENT_SCRIPT:'Waiting for Facebook…',REAL_PREFLIGHT_WAITING_FOR_MEMBER_PAGE_RENDER:'Checking member…',REAL_PREFLIGHT_WAITING_FOR_DOM_STABILITY:'Waiting for Facebook…',TRIGGER_DISCOVERY:'Finding member actions…',MENU_OPENING:'Opening member actions…',REMOVE_CONTROL_DISCOVERY:'Checking removal control…'};
+        const stages=[];
+        document.getElementById('remove').addEventListener('click',async()=>{
+          const discovery=await MemberAudit.removalControlDiagnosticDom.discoverMemberRemovalSurface({
+            member,navigationStartedAt:new Date().toISOString(),
+            readinessOptions:{routeReader:()=>({groupKey:'safe-group',memberKey:'member-1'}),bridgeReader:()=>bridgeReady},
+            onStage:(stage)=>{stages.push(stage);progress.textContent=stageMessages[stage]||progress.textContent}
+          });
+          progress.textContent=discovery.result;
+          const timeout=await MemberAudit.removalControlDiagnosticDom.waitForMemberRemovalSurfaceReady({member,timeoutMs:60,maxAttempts:3,quietMs:5,routeReader:()=>({groupKey:'safe-group',memberKey:'member-1'}),bridgeReader:()=>true,signalReader:()=>[],sleep:(ms)=>new Promise(resolve=>setTimeout(resolve,ms))});
+          const r=discovery.readiness;
+          const cases=[
+            ['Content/bridge readiness waited successfully',r.contentScriptReady&&r.bridgeReady],
+            ['Delayed member page was observed',r.memberPageRendered&&r.observedSignals.includes('GROUP_POSTS_TAB')],
+            ['Delayed profile-settings trigger was observed',r.observedSignals.includes('PROFILE_SETTINGS_MENU_TRIGGER')&&Boolean(triggerRenderedAt)],
+            ['DOM reached quiet state before trigger discovery',r.domStable&&Date.parse(r.triggerDiscoveryStartedAt)>=Date.parse(r.domStableAt)],
+            ['Shared locator selected profile-settings semantic',discovery.triggerDiscovery.selectedCandidate.neutralIntent==='PROFILE_SETTINGS_MORE_OPTIONS'],
+            ['Exact-route fallback remained bounded',discovery.triggerDiscovery.selectedCandidate.memberContextBindingMethod==='EXACT_GROUP_MEMBER_ROUTE_FALLBACK'||discovery.triggerDiscovery.selectedCandidate.memberContextBindingMethod==='DOM_MEMBER_REGION'],
+            ['Safe Remove member control was found',discovery.result==='DIAGNOSTIC_SAFE_REMOVE_CONTROL_FOUND'&&discovery.selectedCandidate.label==='Remove member'],
+            ['Exactly one neutral click occurred',neutralClicks===1&&discovery.neutralMenuClickCount===1],
+            ['No destructive click occurred',destructiveClicks===0&&discovery.destructiveClickCount===0&&discovery.destructiveClickAttempted===false],
+            ['Readiness timeout remains explicit',timeout.failureReason==='MEMBER_PAGE_RENDER_TIMEOUT'&&!timeout.ready],
+            ['Normal flow showed compact readiness progress',stages.includes('REAL_PREFLIGHT_WAITING_FOR_MEMBER_PAGE_RENDER')&&stages.includes('TRIGGER_DISCOVERY')],
+            ['No manual preflight button exists',![...document.querySelectorAll('button')].some((button)=>button.textContent.includes('BEGIN REAL REMOVAL PREFLIGHT'))]
+          ];
+          const passed=cases.filter(([,ok])=>ok).length,summary=document.getElementById('summary');summary.textContent=`${passed}/${cases.length} passed — ${passed===cases.length?'PASS':'FAIL'}`;summary.className=passed===cases.length?'pass':'fail';
+          for(const [name,ok] of cases){const li=document.createElement('li');li.className=ok?'pass':'fail';li.textContent=`${ok?'PASS':'FAIL'} — ${name}`;document.getElementById('results').append(li)}
+        },{once:true});
+        document.getElementById('remove').click();
+      }catch(error){document.getElementById('error').textContent=error.stack||error.message;document.getElementById('summary').textContent='Fixture failed — FAIL';document.getElementById('summary').className='fail'}
+    })();
+  </script>
+</body>
+</html>

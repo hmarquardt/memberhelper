@@ -35,6 +35,13 @@
     try {
       if (!root.facebookRules.isAppropriatePage()) return;
       root.diagnostics.observePerformanceResources();
+      // A diagnostic session owns its foreground member page before any
+      // destructive/recon path. It can open only the neutral member menu.
+      if (await root.removalControlDiagnosticDom.initDiagnosticPage()) return;
+      // A persisted real-removal session owns its foreground member page.
+      // It is checked before read-only recon so destructive and recon paths
+      // cannot operate on the same page concurrently.
+      if (await root.realRemovalDom.initActionPage()) return;
       context = await root.activityRecon.initContext();
       if (context.role === 'inspection') {
         root.ui.mountInspection();
@@ -65,14 +72,27 @@
     }
   }
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if(message?.type==='MEMBERHELPER_PAGE_READY'){
+      const route=root.facebookRules.groupScopedMemberRouteInfo(location.href);
+      sendResponse({ready:true,contentScriptReadyAt:new Date().toISOString(),documentReadyState:document.readyState,bridgeReady:root.diagnostics.pageBridgeInitialized(),route});
+      return false;
+    }
     if (message?.type === 'TOGGLE_AUDIT_PANEL') root.ui.toggle();
     if (message?.type === 'ACTIVITY_INSPECTION_RESULT') {
       root.activityRecon.handleInspectionResult(message.payload).catch((error) => root.diagnostics.addError('inspection result handling', error));
     }
+    if (message?.type === 'REAL_REMOVAL_PREFLIGHT_UPDATE') root.ui.renderRealPreflightUpdate(message.payload);
+    if (message?.type === 'REAL_REMOVAL_ACTION_RESULT') root.ui.handleRealRemovalActionResult(message.payload);
+    if(message?.type==='REAL_REMOVAL_RESUME_ONE_CLICK'){root.realRemovalDom.resumeOneClick().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));return true;}
+    if(message?.type==='REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'){root.realRemovalDom.reconcileUncertainSessionEntry().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));return true;}
+    if(message?.type==='REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'){root.realRemovalDom.reconcileUncertainSessionEntry().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));return true;}
+    if (message?.type === 'REAL_REMOVAL_SESSION_RELEASED') root.realRemovalDom.handleSessionReleased(message.payload);
     if (message?.type === 'PREPARE_AUDIT_RESET') {
       Promise.allSettled([
         root.scanner.prepareForReset(),
-        root.activityRecon.pause('Preparing to clear local audit data')
+        root.activityRecon.pause('Preparing to clear local audit data'),
+        root.removalControlDiagnosticDom.stopActiveSession('Preparing to clear local audit data'),
+        root.realRemovalDom.stopActiveSession('Preparing to clear local audit data')
       ]).then(() => sendResponse({ ok: true }));
       return true;
     }

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Guarded Real Removal Fixtures</title>
+  <link rel="stylesheet" href="../ui.css">
+  <style>
+    body{font:15px/1.45 system-ui,sans-serif;margin:2rem;color:#17202a}.pass{color:#087f23}.fail{color:#b42318}li{margin:.4rem 0}
+    .fixture{max-width:720px;border:1px solid #aab3be;border-radius:8px;padding:1rem;background:#f8fafc}.fixture [role=article]{border:1px dashed #7b8794;padding:.7rem}.warning{padding:.5rem;background:#fff1cf}.click-log{font-weight:700}
+  </style>
+</head>
+<body>
+  <h1>v1.7.2.1 Stable Guarded One-Click Removal</h1>
+  <p>This page uses synthetic DOM only. It never loads or navigates to Facebook.</p>
+  <section class="fixture" aria-label="Synthetic Facebook-like fixture">
+    <h2>Jane Example</h2>
+    <div role="article" data-member-card>
+      <a href="https://www.facebook.com/groups/safe-group/user/member-1/">Jane Example</a>
+      <div role="menu" aria-label="Jane Example actions">
+        <button type="button" role="menuitem">Remove member</button>
+        <button type="button" role="menuitem">Remove and ban</button>
+        <button type="button" role="menuitem">Ban member</button>
+        <button type="button" role="menuitem">Remove post</button>
+        <button type="button" role="menuitem">Remove</button>
+      </div>
+    </div>
+    <div role="dialog" data-safe-dialog>Remove Jane Example from this group? <button type="button">Remove</button></div>
+    <div role="dialog" data-unsafe-dialog>Remove and ban Jane Example? <button type="button">Remove</button></div>
+    <p class="warning" data-warning>Action blocked. Try again later.</p>
+    <p class="click-log" id="click-log">Synthetic destructive clicks: 0</p>
+    <section aria-label="Synthetic session recovery">
+      <h3>Real-removal session recovery</h3>
+      <button type="button" data-begin-preflight disabled>BEGIN REAL REMOVAL PREFLIGHT</button>
+      <p data-session-result>Session acquired → injected preflight failure → session released</p>
+      <button type="button" data-clear-stale>CLEAR STALE REAL-REMOVAL SESSION</button>
+      <p data-stale-result>Stale pre-destructive session ready to clear</p>
+    </section>
+    <section aria-label="Complete synthetic one-member removal flow">
+      <h3>Complete guarded one-member flow</h3>
+      <p data-full-flow>Reviewed REMOVE → automatic guarded preflight → Profile settings menu → Remove member → Current membership verified → Facebook confirmation → REAL_REMOVE_CONFIRMED</p>
+      <p data-presence>Current membership: waiting</p>
+      <p data-full-result>Result: waiting</p>
+    </section>
+  </section>
+  <h2 id="summary">Running fixtures…</h2>
+  <p id="error" class="fail" role="alert"></p>
+  <ol id="results"></ol>
+  <script>addEventListener('error',event=>{document.getElementById('error').textContent=`Fixture error: ${event.error?.message||event.message}`})</script>
+  <script>globalThis.MemberAudit={reviewQueue:{normalizedClassification:(member,classification)=>classification?.classification||({INACTIVE_CANDIDATE:'INACTIVE_CANDIDATE',ACTIVE_EVIDENCE_FOUND:'ACTIVE',UNKNOWN_ACTIVITY:'UNKNOWN',INSPECTION_ERROR:'ERROR'}[member?.activityReconState]||'AWAITING')}};</script>
+  <script src="../facebook-rules.js"></script>
+  <script src="../review-queue.js"></script>
+  <script src="../removal-workflow.js"></script>
+  <script src="../real-removal-session.js"></script>
+  <script src="../real-removal.js"></script>
+  <script src="../real-removal-focus.js"></script>
+  <script src="../removal-control-diagnostic.js"></script>
+  <script src="../real-removal-dom.js"></script>
+  <script src="real-removal-fixtures.js"></script>
+  <script src="real-removal-session-fixtures.js"></script>
+  <script src="membership-presence-fixtures.js"></script>
+  <script src="one-click-removal-fixtures.js"></script>
+  <script src="removal-readiness-fixtures.js"></script>
+  <script src="execution-handoff-fixtures.js"></script>
+  <script src="intent-wiring-fixtures.js"></script>
+  <script src="facebook-confirmation-fixtures.js"></script>
+  <script src="removal-reconciliation-fixtures.js"></script>
+  <script>
+    try {
+      const api=MemberAudit.realRemoval, route={groupKey:'safe-group',memberKey:'member-1'}, member={memberId:'member-1',groupKey:'safe-group'};
+      const discovered=MemberAudit.realRemovalDom.discoverRemoveControls({...member,displayName:'Jane Example'},route);
+      let clicks=0;document.querySelector('[data-member-card] button').addEventListener('click',()=>{clicks+=1;document.getElementById('click-log').textContent=`Synthetic destructive clicks: ${clicks}`});
+      const safe=discovered.find(x=>x.controlLabel==='Remove member'), unsafe=discovered.find(x=>x.controlLabel==='Remove and ban');
+      if(safe.allowed)safe.node.click();
+      const safeDialog=document.querySelector('[data-safe-dialog]'), unsafeDialog=document.querySelector('[data-unsafe-dialog]');
+      const membershipPresence=api.evaluateLiveMembershipPresence({identity:{expectedGroupKey:'safe-group',expectedMemberId:'member-1',observedGroupKey:'safe-group',observedMemberId:'member-1',facebookIdentityVerified:true},menuContext:{verified:true},selectedRemovalControl:safe});
+      const oneClickIntent=api.evaluateOneClickRemovalIntent({member:{eligibilityClassification:'ELIGIBLE',activityReconState:'INACTIVE_CANDIDATE'},decision:{decision:'WOULD_REMOVE'},settings:{realRemovalEnabled:true,realRemovalAcknowledgedVersion:'1.7.2.1'},extensionVersion:'1.7.2.1',targetCount:1,explicitHumanRemove:true});
+      const confirmation=api.assessConfirmationDialog({text:safeDialog.textContent,control:{label:'Remove',memberIdentityMatch:true,groupIdentityMatch:true}});
+      let confirmationClicks=0;safeDialog.querySelector('button').addEventListener('click',()=>{confirmationClicks+=1});if(oneClickIntent.allowed&&confirmation.allowed)safeDialog.querySelector('button').click();
+      const fullOutcome=api.verificationOutcome({successText:'Member removed from the group',memberPresent:false,removalControlPresent:false,clickSent:clicks===1&&confirmationClicks===1});
+      document.querySelector('[data-presence]').textContent=`Current membership: ${membershipPresence.verified?'Verified':'Unverified'} from ${membershipPresence.strongestEvidence}`;
+      document.querySelector('[data-full-result]').textContent=`Result: ${fullOutcome}`;
+      const lifecycle=MemberAudit.realRemovalSession, lifecycleNow='2026-08-03T12:10:00.000Z';
+      const acquired=lifecycle.normalize({id:'browser-session',type:'real_removal_session',status:'ACTIVE',stage:lifecycle.STAGES.DISCOVERING_TRIGGER,heartbeatAt:'2026-08-03T12:09:00.000Z',destructiveActionStarted:false,destructiveClickAttempted:false},lifecycleNow);
+      const released=lifecycle.release(lifecycle.heartbeat(acquired,lifecycle.STAGES.ABORTED,{status:'REAL_REMOVE_ABORTED'},lifecycleNow),'INJECTED_PREFLIGHT_FAILURE',lifecycleNow);
+      document.querySelector('[data-begin-preflight]').disabled=!lifecycle.reconcileForAcquisition([released],lifecycleNow).allowed;
+      document.querySelector('[data-session-result]').textContent='Session released — BEGIN REAL REMOVAL PREFLIGHT is available again';
+      const staleSession=lifecycle.normalize({...acquired,id:'browser-stale',heartbeatAt:'2026-08-03T11:59:00.000Z',updatedAt:'2026-08-03T11:59:00.000Z'},lifecycleNow);
+      const clearButton=document.querySelector('[data-clear-stale]');clearButton.disabled=!lifecycle.canClearStale(staleSession,lifecycleNow);
+      const staleCleared=lifecycle.release(staleSession,'USER_CLEARED_STALE_SESSION',lifecycleNow);document.querySelector('[data-stale-result]').textContent='Stale pre-destructive session cleared safely';
+      const browserCases=[
+        ['Exact Remove member discovered',safe?.allowed===true],
+        ['Remove and ban rejected',unsafe?.allowed===false&&unsafe.denylistMatch===true],
+        ['Ban rejected',discovered.find(x=>x.controlLabel==='Ban member')?.allowed===false],
+        ['Remove post rejected',discovered.find(x=>x.controlLabel==='Remove post')?.allowed===false],
+        ['Ambiguous Remove rejected',discovered.find(x=>x.controlLabel==='Remove')?.allowed===false],
+        ['Identity mismatch rejects exact label',api.assessRemovalControl({label:'Remove member',memberIdentityMatch:false,groupIdentityMatch:true}).allowed===false],
+        ['Safe confirmation dialog accepted',api.assessConfirmationDialog({text:safeDialog.textContent,control:{label:'Remove',memberIdentityMatch:true,groupIdentityMatch:true}}).allowed===true],
+        ['Ban confirmation dialog rejected',api.assessConfirmationDialog({text:unsafeDialog.textContent,control:{label:'Remove',memberIdentityMatch:true,groupIdentityMatch:true}}).allowed===false],
+        ['Warning text recognized',api.WARNING.test(document.querySelector('[data-warning]').textContent)],
+        ['Only synthetic accepted control was clicked',clicks===1],
+        ['No bulk executor exists',!Object.hasOwn(api,'executeQueue')],
+        ['No Facebook navigation occurred',location.protocol==='file:'||location.hostname==='localhost'],
+        ['Complete flow verifies membership from live safe control',membershipPresence.verified&&membershipPresence.strongestEvidence==='LIVE_MEMBER_REMOVAL_CONTROL'],
+        ['Complete reviewed flow requires no typed-name commissioning step',oneClickIntent.allowed&&!Object.hasOwn(oneClickIntent,'typedNameRequired')],
+        ['Complete flow uses one remove and one confirmation click',clicks===1&&confirmationClicks===1],
+        ['Complete flow reaches REAL_REMOVE_CONFIRMED',fullOutcome==='REAL_REMOVE_CONFIRMED'],
+        ['Injected preflight failure releases session',released.status==='RELEASED'&&released.releaseReason==='INJECTED_PREFLIGHT_FAILURE'],
+        ['Begin preflight becomes available after release',document.querySelector('[data-begin-preflight]').disabled===false],
+        ['Stale pre-destructive session exposes safe clear',clearButton.disabled===false],
+        ['Stale clear records release',staleCleared.status==='RELEASED'&&staleCleared.releaseReason==='USER_CLEARED_STALE_SESSION'],
+        ['Uncertain destructive session cannot expose safe clear',!lifecycle.canClearStale({...staleSession,destructiveClickAttempted:true},lifecycleNow)]
+      ];
+      const node=MemberAuditRealRemovalFixtures.run();
+      const sessions=MemberAuditRealRemovalSessionFixtures.run();
+      const membership=MemberAuditMembershipPresenceFixtures.run();
+      const oneClick=MemberAuditOneClickRemovalFixtures.run();
+      const readiness=MemberAuditRemovalReadinessFixtures.run();
+      const handoff=MemberAuditExecutionHandoffFixtures.run();
+      const intentWiring=MemberAuditIntentWiringFixtures.run();
+      const facebookConfirmation=MemberAuditFacebookConfirmationFixtures.run();
+      const reconciliation=MemberAuditRemovalReconciliationFixtures.run();
+      const results=[...node.results,...sessions.results,...membership.results,...oneClick.results,...readiness.results,...handoff.results,...intentWiring.results,...facebookConfirmation.results,...reconciliation.results,...browserCases.map(([name,passed])=>({name,passed,failure:passed?null:'Expected browser DOM assertion failed.'}))];
+      const passed=results.filter(x=>x.passed).length, summary=document.getElementById('summary');
+      summary.textContent=`${passed}/${results.length} passed — ${passed===results.length?'PASS':'FAIL'}`;summary.className=passed===results.length?'pass':'fail';
+      for(const result of results){const li=document.createElement('li');li.className=result.passed?'pass':'fail';li.textContent=`${result.passed?'PASS':'FAIL'} — ${result.name}${result.failure?`: ${result.failure}`:''}`;document.getElementById('results').append(li)}
+    } catch(error) { document.getElementById('error').textContent=`Fixture error: ${error.stack||error.message}`; document.getElementById('summary').textContent='Fixture failed to load — FAIL'; document.getElementById('summary').className='fail'; }
+  </script>
+</body>
+</html>

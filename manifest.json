@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Facebook Group Member Audit — Dry Run",
-  "version": "1.7.0",
-  "description": "Locally observes Facebook Group member pages and reviews possible inactivity. Dry run only; never changes Facebook state.",
+  "name": "Facebook Group Member Audit",
+  "version": "1.7.2.7",
+  "description": "Audits Facebook Group member activity and supports explicitly confirmed, one-at-a-time member removal.",
   "minimum_chrome_version": "109",
   "permissions": [],
   "host_permissions": [
@@ -13,9 +13,8 @@
     "service_worker": "service-worker.js"
   },
   "action": {
-    "default_title": "Facebook Group Member Audit — Dry Run"
+    "default_title": "Facebook Group Member Audit"
   },
-  "options_page": "options.html",
   "content_scripts": [
     {
       "matches": [
@@ -40,6 +39,13 @@
         "scanner.js",
         "review-queue.js",
         "removal-workflow.js",
+        "real-removal-session.js",
+        "real-removal.js",
+        "real-removal-focus.js",
+        "real-removal-diagnostics.js",
+        "removal-control-diagnostic.js",
+        "real-removal-dom.js",
+        "removal-control-diagnostic-dom.js",
         "ui.js",
         "content.js"
       ],

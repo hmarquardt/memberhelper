@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Live Removal Control Diagnostic Fixtures</title>
+  <style>body{font:15px/1.45 system-ui,sans-serif;margin:2rem;color:#17202a}.pass{color:#087f23}.fail{color:#b42318}li{margin:.4rem 0}.fixture{max-width:760px;border:1px solid #aab3be;border-radius:8px;padding:1rem;background:#f8fafc}.fixture [role=menu]{border:1px dashed #7b8794;padding:.7rem}.status{font-weight:700}.danger{color:#b42318}</style>
+</head>
+<body>
+  <h1>v1.7.1.2 Live Removal Control Diagnostic</h1>
+  <p>This fixture uses synthetic DOM only and never navigates to Facebook.</p>
+  <section class="fixture" aria-label="Synthetic Facebook member menu">
+    <p>Real removal: <strong>disabled</strong></p>
+    <nav aria-label="Facebook navigation"><button type="button" aria-haspopup="menu">More</button></nav>
+    <section data-member-header>
+      <a href="https://www.facebook.com/groups/safe-group/user/member-1/">Jane Example</a>
+      <a href="https://www.facebook.com/groups/safe-group/user/member-1/posts/">Group posts</a>
+    </section>
+    <button type="button" data-unrelated-remove>Remove member</button>
+    <div id="neutral-menu" role="button" tabindex="0" aria-label="Profile settings see more options" aria-haspopup="menu" aria-expanded="false"><svg aria-hidden="true"></svg></div>
+    <div role="button" tabindex="0" aria-label="Options" aria-haspopup="dialog" aria-expanded="false"></div>
+      <div role="menu" hidden>
+        <button type="button" role="menuitem">Remove member</button>
+        <button type="button" role="menuitem">Remove and ban</button>
+        <button type="button" role="menuitem">Ban member</button>
+        <button type="button" role="menuitem">Remove post</button>
+        <button type="button" role="menuitem">Remove</button>
+      </div>
+    <article><button type="button" aria-haspopup="menu">More</button><p>Unrelated post card</p></article>
+    <p class="status" id="diagnostic-status">Waiting to inspect.</p>
+    <p id="click-count">Neutral menu clicks: 0 · destructive clicks: 0</p>
+  </section>
+  <h2 id="summary">Running fixtures…</h2>
+  <p id="error" class="fail" role="alert"></p>
+  <ol id="results"></ol>
+  <script>addEventListener('error',event=>{document.getElementById('error').textContent=`Fixture error: ${event.error?.message||event.message}`})</script>
+  <script>globalThis.MemberAudit={reviewQueue:{normalizedClassification:()=> 'INACTIVE_CANDIDATE'}};</script>
+  <script src="../facebook-rules.js"></script>
+  <script src="../removal-workflow.js"></script>
+  <script src="../real-removal.js"></script>
+  <script src="../real-removal-focus.js"></script>
+  <script src="../removal-control-diagnostic.js"></script>
+  <script src="../real-removal-dom.js"></script>
+  <script src="../removal-control-diagnostic-dom.js"></script>
+  <script src="removal-control-diagnostic-fixtures.js"></script>
+  <script src="member-action-trigger-fixtures.js"></script>
+  <script src="profile-settings-trigger-fixtures.js"></script>
+  <script>
+    try {
+      const menu=document.querySelector('[role=menu]'),neutral=document.getElementById('neutral-menu');let neutralClicks=0,destructiveClicks=0;
+      neutral.addEventListener('click',()=>{neutralClicks+=1;neutral.setAttribute('aria-expanded','true');menu.hidden=false});
+      for(const item of menu.querySelectorAll('[role=menuitem]'))item.addEventListener('click',()=>{destructiveClicks+=1});
+      const member={memberId:'member-1',groupKey:'safe-group',displayName:'Jane Example'},route={memberKey:'member-1',groupKey:'safe-group'};
+      const inventory=MemberAudit.removalControlDiagnosticDom.inventoryMemberActionTriggers(member),before=MemberAudit.removalControlDiagnosticDom.visibleMenuSnapshot();
+      inventory.ranked.selectedCandidate.node.click();
+      const after=MemberAudit.removalControlDiagnosticDom.visibleMenuSnapshot(),opened=MemberAudit.removalControlDiagnosticDom.detectOpenedMenuSurface(inventory.ranked.selectedCandidate,before,after);
+      const discovered=MemberAudit.realRemovalDom.discoverRemovalMenuControls(member,route,opened.selectedSurface);
+      const evaluated=MemberAudit.removalControlDiagnostic.evaluateControls(discovered);
+      document.getElementById('diagnostic-status').textContent=evaluated.result==='DIAGNOSTIC_SAFE_REMOVE_CONTROL_FOUND'?`${inventory.ranked.candidatesObserved} triggers inventoried · Profile settings menu selected · menu verified · Remove member accepted · No removal action performed.`:evaluated.result;
+      let guardBlocked=false;try{MemberAudit.realRemovalDom.dispatchDestructiveClick(discovered.find(x=>x.allowed)?.node,{diagnosticOnly:true,destructiveClickAllowed:false,mode:MemberAudit.removalControlDiagnostic.MODE})}catch(error){guardBlocked=error.message==='DESTRUCTIVE_CLICK_FORBIDDEN_IN_DIAGNOSTIC_MODE'}
+      document.getElementById('click-count').textContent=`Neutral menu clicks: ${neutralClicks} · destructive clicks: ${destructiveClicks}`;
+      const browserCases=[
+        ['Real-removal gate is not needed for synthetic inspection',true],
+        ['Trigger inventory observed page controls',inventory.ranked.candidatesObserved>=4],
+        ['Profile settings semantic recognized',inventory.ranked.selectedCandidate?.neutralIntent==='PROFILE_SETTINGS_MORE_OPTIONS'],
+        ['Route-authoritative member context accepted',inventory.ranked.selectedCandidate?.memberContextMatch===false&&inventory.ranked.selectedCandidate?.memberContextSatisfied===true&&inventory.ranked.selectedCandidate?.memberContextBindingMethod==='EXACT_GROUP_MEMBER_ROUTE_FALLBACK'],
+        ['Icon-only member trigger selected',inventory.ranked.selectedCandidate?.ariaLabel==='Profile settings see more options'],
+        ['Generic dialog Options remains rejected',inventory.ranked.candidates.some(x=>x.label==='Options'&&!x.eligible&&['MEMBER_CONTEXT_NOT_ESTABLISHED','POPUP_TYPE_NOT_MENU'].includes(x.rejectionReason))],
+        ['Global More trigger rejected',inventory.ranked.candidates.some(x=>['GLOBAL_HEADER','NAVIGATION'].includes(x.boundingRegion)&&!x.accepted)],
+        ['Post-card More trigger rejected',inventory.ranked.candidates.some(x=>x.boundingRegion==='POST'&&!x.accepted)],
+        ['Neutral member menu opened exactly once',neutralClicks===1&&!menu.hidden],
+        ['New member menu surface verified',opened.verification.result==='DIAGNOSTIC_MENU_OPENED'&&opened.selectedSurface===menu],
+        ['Menu-item discovery is scoped to newly opened surface',discovered.every(x=>menu.contains(x.node))&&!discovered.some(x=>x.node===document.querySelector('[data-unrelated-remove]'))],
+        ['Member identity context accepts exact safe control',evaluated.selectedCandidate?.label==='Remove member'],
+        ['Remove and ban is denied',evaluated.observedControls.find(x=>x.label==='Remove and ban')?.denylistMatch===true],
+        ['Ban member is denied',evaluated.observedControls.find(x=>x.label==='Ban member')?.allowed===false],
+        ['Remove post is denied',evaluated.observedControls.find(x=>x.label==='Remove post')?.allowed===false],
+        ['Ambiguous Remove is denied',evaluated.observedControls.find(x=>x.label==='Remove')?.allowed===false],
+        ['Identity mismatch rejects safe wording',MemberAudit.removalControlDiagnostic.evaluateControls(MemberAudit.realRemovalDom.discoverRemovalMenuControls({...member,memberId:'other'},route)).selectedCandidate===null],
+        ['Lowest click dispatcher blocks diagnostic context',guardBlocked],
+        ['Synthetic destructive click count remains zero',destructiveClicks===0],
+        ['Fixture stayed local',location.protocol==='file:'||['localhost','127.0.0.1'].includes(location.hostname)]
+      ];
+      const node=MemberAuditRemovalControlDiagnosticFixtures.run(),triggerNode=MemberAuditMemberActionTriggerFixtures.run(),profileNode=MemberAuditProfileSettingsTriggerFixtures.run();
+      const results=[...node.results,...triggerNode.results,...profileNode.results,...browserCases.map(([name,passed])=>({name,passed,failure:passed?null:'Expected browser diagnostic assertion failed.'}))];
+      const passed=results.filter(x=>x.passed).length,summary=document.getElementById('summary');summary.textContent=`${passed}/${results.length} passed — ${passed===results.length?'PASS':'FAIL'}`;summary.className=passed===results.length?'pass':'fail';
+      for(const result of results){const li=document.createElement('li');li.className=result.passed?'pass':'fail';li.textContent=`${result.passed?'PASS':'FAIL'} — ${result.name}${result.failure?`: ${result.failure}`:''}`;document.getElementById('results').append(li)}
+    } catch(error){document.getElementById('error').textContent=`Fixture error: ${error.stack||error.message}`;document.getElementById('summary').textContent='Fixture failed to load — FAIL';document.getElementById('summary').className='fail'}
+  </script>
+</body>
+</html>
