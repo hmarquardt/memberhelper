@@ -85,7 +85,6 @@
     if (message?.type === 'REAL_REMOVAL_ACTION_RESULT') root.ui.handleRealRemovalActionResult(message.payload);
     if(message?.type==='REAL_REMOVAL_RESUME_ONE_CLICK'){root.realRemovalDom.resumeOneClick().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));return true;}
     if(message?.type==='REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'){root.realRemovalDom.reconcileUncertainSessionEntry().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));return true;}
-    if(message?.type==='REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'){root.realRemovalDom.reconcileUncertainSessionEntry().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));return true;}
     if (message?.type === 'REAL_REMOVAL_SESSION_RELEASED') root.realRemovalDom.handleSessionReleased(message.payload);
     if (message?.type === 'PREPARE_AUDIT_RESET') {
       Promise.allSettled([

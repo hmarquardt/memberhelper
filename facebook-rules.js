@@ -724,9 +724,18 @@
     // authorship/card/timestamp pipeline has completed.  The bounded div/li
     // additions cover Facebook feed units whose attribution is not exposed
     // through a heading, button, link, or span.
-    const markerNodes = [...main.querySelectorAll('h1, h2, h3, [role="heading"], button, [role="button"], a, [aria-label], article, [role="article"], div, li, span')]
+    const markerCandidates = [...main.querySelectorAll('h1, h2, h3, [role="heading"], button, [role="button"], a, [aria-label], article, [role="article"], div, li, span')]
       .filter(isVisible).slice(0, 6000).map((node) => ({ node, text: controlLabel(node) }))
       .filter((item) => item.text && item.text.length <= 1600 && CARD_AUTHORSHIP_PATTERN.test(item.text));
+    // Broad feed containers are capture fallbacks, not independent authorship
+    // origins. When a more specific visible descendant already carries the
+    // authored signal, keep that element-backed origin and bind it upward to
+    // the card. This avoids serializing the same signal once from the article
+    // text aggregate and again from its authored span/button/link.
+    const markerNodes = markerCandidates.filter((candidate) => {
+      if (!candidate.node.matches?.('article, [role="article"], div, li')) return true;
+      return !markerCandidates.some((other) => other.node !== candidate.node && candidate.node.contains(other.node));
+    });
     const byContainer = new Map();
     const unboundAuthorshipDiagnostics = [];
     const liveAuthorshipCandidates = [];

@@ -2,7 +2,7 @@
 
 > **REAL REMOVAL IS DISABLED BY DEFAULT.**
 >
-> v1.7.2.3 can remove exactly one explicitly reviewed Facebook Group member through Facebook's visible UI. The administrator enables the durable real-removal preference once and deliberately chooses **REMOVE** for each reviewed member. MemberHelper then waits for the exact member route, rendered member surface, and bounded DOM stability before performing identity, live member-menu, safe-control, Facebook-confirmation, and result-verification checks automatically. A recent successful preflight survives ordinary UI and service-worker lifecycle changes for ten minutes, but the action still re-discovers the live Facebook control before clicking. There is no bulk or classifier-driven automatic removal, ban, suspend, mute, block, GraphQL mutation replay, or independent API client.
+> v1.7.2.7 can remove exactly one explicitly reviewed Facebook Group member through Facebook's visible UI. The administrator enables the durable real-removal preference once and deliberately chooses **REMOVE** for each reviewed member. MemberHelper then waits for the exact member route, rendered member surface, and bounded DOM stability before performing identity, live member-menu, safe-control, Facebook-confirmation, and result-verification checks automatically. A recent successful preflight survives ordinary UI and service-worker lifecycle changes for ten minutes, but the action still re-discovers the live Facebook control before clicking. There is no bulk or classifier-driven automatic removal, ban, suspend, mute, block, GraphQL mutation replay, or independent API client.
 
 ## Project overview
 
@@ -58,7 +58,7 @@ After editing extension files, return to `chrome://extensions`, click the extens
 
 The persisted `WOULD_REMOVE` decision remains separate from automated classification. It does not execute by itself: real removal must be separately enabled in Settings, and the moderator must deliberately click **REMOVE** on that member. Keyboard shortcuts are available while the Review Queue has focus (`K` Keep, `R` Remove, `S` Skip, `N` Next, `O` Open profile) and are ignored while typing. **Advance after decision / confirmed removal** can move the review view forward, but only a new explicit Remove click can initiate another Facebook action.
 
-The settings page is available from the extension details page or from **Diagnostics → Settings**. Defaults are six calendar months of membership, a 180-day inactivity window, a 3000 ms major-navigation delay, a recon batch size of 1, and **Background when possible** inspection-tab behavior. Batch size can be 1, 5, 10, 25, 50, 100, or **All eligible**. Choose **Keep visible** only if Chrome throttles background Facebook rendering during field tests.
+Settings are available inside the audit panel under **Diagnostics → Settings**. Defaults are six calendar months of membership, a 180-day inactivity window, a 3000 ms major-navigation delay, a recon batch size of 1, and **Background when possible** inspection-tab behavior. Batch size can be 1, 5, 10, 25, 50, 100, or **All eligible**. Choose **Keep visible** only if Chrome throttles background Facebook rendering during field tests.
 
 ## How discovery works
 
@@ -179,7 +179,7 @@ Simulation performs a fresh local preflight, verifies `groupKey + memberId`, com
 
 Workflow state is separate from both classification and the human decision. States cover ready/open confirmation, simulated completion/failure, cancellation, stale review, identity mismatch, and classification change. Changing WOULD REMOVE to KEEP or SKIP cancels current execution eligibility but preserves decision history and any prior action log. A completed simulation is idempotent unless a future explicit retry mechanism is added.
 
-### Stable guarded one-click removal (v1.7.2.3)
+### Stable guarded one-click removal (v1.7.2.7)
 
 Real removal defaults off on a fresh install or missing/malformed preference. Enabling it requires typing **ENABLE REAL REMOVAL** in Settings once; the explicit preference then remains enabled across extension updates, browser restarts, and service-worker restarts until the moderator chooses **DISABLE REAL REMOVAL**. **CANCEL CURRENT REMOVAL** releases a safe pre-destructive session without changing that durable preference. Simulation remains available in either mode.
 
@@ -200,8 +200,6 @@ v1.7.2.5 completes the production one-click removal handoff. A successful guarde
 v1.7.2.6 repairs the Review Queue production-removal entry point so the primary **REMOVE** action always starts an `EXPLICIT_REVIEW_REMOVE_BUTTON` workflow. The intent is fixed at the first persisted boundary — before any session lookup, tab opening, preflight, or route discovery — and can never default to `PREFLIGHT_ONLY`. A fresh REMOVE click safely upgrades a healthy pre-destructive `PREFLIGHT_ONLY` commissioning session to production intent; uncertain/post-destructive sessions are never replaced. The Removal Queue now exposes a primary REMOVE per row, the old Removal-review modal is repurposed as **Advanced removal tools** (Diagnostics / Commissioning / Session sections, with the typed-name input only inside Simulation), and disabled REMOVE controls explain themselves via help text. The obsolete Chrome Options page is removed from the package; all settings, including the durable real-removal preference, live in the in-app Settings panel.
 
 v1.7.2.7 completes the guarded Facebook member-removal lifecycle. After the single validated Remove-member click, Facebook's native confirmation modal is discovered semantically (bounded dialog/option/button inventory, no global text matching), optional ban and content-deletion controls are verified OFF, and only then is exactly one plain removal confirmation clicked. MemberHelper never enables an unsafe option; it may only toggle a confidently identified, known-selected unsafe checkbox OFF (bounded, separately logged), otherwise it stops with an exact failure (`FACEBOOK_CONFIRMATION_UNSAFE_OPTION_SELECTED`, `FACEBOOK_CONFIRMATION_UNSAFE_OPTION_STATE_UNKNOWN`, `FACEBOOK_CONFIRMATION_AMBIGUOUS`). If the moderator completes Facebook's modal manually, MemberHelper observes it, never claims the confirmation click, and reconciles `REAL_REMOVE_CONFIRMED` with `confirmationSource: MANUAL_FACEBOOK_CONFIRMATION_OBSERVED` once fresh membership evidence establishes absence. Confirmed or already-absent members are reconciled into durable member/workflow state (`membershipStatus`, `removalStatus`, `removedAt`, `removedByActionId`, `removalConfirmationSource`), excluded from the executable Removal Queue and Review Queue immediately and across reloads, while their historical records remain for audit and export. Uncertain sessions reconcile only on explicit Facebook absence evidence — never on a missing control alone.
-
-v1.7.2.7 completes the guarded Facebook member-removal lifecycle. After the single validated Remove-member click, Facebook's native confirmation modal is discovered semantically (bounded dialog/option/button inventory — no global text matching), optional ban and content-deletion controls are verified OFF, and only then is exactly one plain removal confirmation clicked. MemberHelper never enables an unsafe option; it may only toggle a confidently identified, known-selected unsafe checkbox OFF (bounded, separately logged), otherwise it stops with an exact failure (`FACEBOOK_CONFIRMATION_UNSAFE_OPTION_SELECTED`, `FACEBOOK_CONFIRMATION_UNSAFE_OPTION_STATE_UNKNOWN`, `FACEBOOK_CONFIRMATION_AMBIGUOUS`). If the moderator completes Facebook's modal manually, MemberHelper observes the disappearance, never claims the confirmation click, and reconciles `REAL_REMOVE_CONFIRMED` with `confirmationSource: MANUAL_FACEBOOK_CONFIRMATION_OBSERVED` once fresh membership evidence establishes absence. Confirmed or already-absent members are reconciled into durable member/workflow state (`membershipStatus`, `removalStatus`, `removedAt`, `removedByActionId`, `removalConfirmationSource`), excluded from the executable Removal Queue and Review Queue immediately and across reloads, while their historical records remain for audit and export. Uncertain sessions reconcile only on explicit Facebook absence evidence, never on a missing control alone.
 
 #### Troubleshooting a failed removal
 
@@ -331,7 +329,7 @@ The browser-runnable regression page `tests/two-stage-assessment-tests.html` cov
 5. Confirm that the exact-six-month record is `GRACE_PERIOD` even though its synthetic activity counts are nonzero; activity must not be inspected.
 6. Confirm eligible synthetic members enter `AWAITING_ACTIVITY_RECON` and do not become candidates from list/mock activity fields alone. Do not run secondary-tab recon on synthetic profile IDs.
 7. Export JSON, reload the Facebook page/extension, and confirm stored results remain.
-8. Remove synthetic data from the settings page with **Remove mock records**.
+8. Remove synthetic data from **Diagnostics → Settings** with **Remove mock records**.
 
 Alternatively, enable **Test mode** in Settings and reload a Facebook Group page to load the same boundary records automatically.
 
@@ -358,7 +356,7 @@ The downloaded JSON contains extension/version and current safety-mode metadata,
 
 ## Clear local audit data
 
-Use **Diagnostics → CLEAR ALL AUDIT DATA** or open the extension Settings page and use the red **CLEAR ALL AUDIT DATA** control. A confirmation asks: “Clear all locally stored member audit data? This cannot be undone. Facebook data will not be changed.”
+Use **Diagnostics → Settings** in the audit panel and choose the red **CLEAR ALL AUDIT DATA** control. A confirmation asks: “Clear all locally stored member audit data? This cannot be undone. Facebook data will not be changed.”
 
 The reset pauses active extension scans/recon, closes extension-created inspection/action tabs, and atomically clears `members`, `scanRuns`, `classifications`, `manualDecisions`, `removalWorkflows`, `moderationActions`, and `diagnostics`. Those stores contain eligibility results, evidence, inspection results, sessions, queues, moderation history, and cached audit metadata. Saved settings—including the explicit real-removal preference—remain unchanged; `lastAuditResetAt` is retained for diagnostics. Facebook cookies, storage, and login state are never cleared; a real removal already confirmed by Facebook cannot be undone by a local reset.
 
@@ -420,7 +418,7 @@ Facebook's current member list is not exposing an exact or safely decisive relat
 This is an unpacked Manifest V3 extension restricted to Facebook Group pages. `manifest.json` loads `page-bridge.js` in Facebook's main world at document start and loads the remaining content scripts in the extension's isolated world at document idle. The service worker owns IndexedDB and tab operations; content scripts communicate with it through Chrome runtime messages.
 
 - `manifest.json` — narrow MV3 entry points and Facebook Group URL scope.
-- `service-worker.js` — IndexedDB schema/transactions, atomic audit reset, toolbar/options routing, reusable inspection-tab navigation, and unexpected-route pauses.
+- `service-worker.js` — IndexedDB schema/transactions, atomic audit reset, toolbar routing, reusable inspection/action-tab navigation, real-removal session lifecycle, and unexpected-route pauses.
 - `db-client.js` — small message-based IndexedDB client.
 - `facebook-rules.js` — centralized Facebook DOM/text heuristics, join parsing, member URL normalization, safe control identification, evidence extraction, and logical surface deduplication.
 - `classifier.js` — eligibility evaluation, activity-date parsing, inclusive recency cutoff, recent/stale/undated evidence assessment, retained coverage scoring, targeted reassessment decisions, and manual-decision conflicts.
@@ -466,6 +464,14 @@ console.log(`MV3 ${manifest.version}: ${files.length} referenced files present`)
 NODE
 ```
 
+Run the complete dependency-free validation pass (syntax, manifest, pure fixtures, and all registered synthetic browser suites) with a locally installed Chrome or Chromium:
+
+```sh
+node tests/run-all-tests.js
+```
+
+Set `CHROME_PATH` if Chrome is installed outside the standard macOS/Linux locations. The runner uses local `file:` fixtures, disables background networking, reports every suite and assertion total, and exits nonzero on failure. Browser-suite registration is centralized in `tests/run-all-tests.js`.
+
 The regression suites can be opened directly in Chrome:
 
 - `tests/activity-evidence-tests.html` — four positive-evidence cases.
@@ -488,7 +494,7 @@ The regression suites can be opened directly in Chrome:
 - `tests/removal-control-diagnostic-tests.html` — v1.7.1.3 browser-visible member-anchor/trigger inventory, profile-settings icon-only selection, route-authoritative context, menu-surface verification, semantic evaluation, identity mismatch, and hard zero-destructive-click fixture. It never loads or navigates to Facebook.
 - `tests/member-action-trigger-fixtures.js` — pure trigger ranking, unrelated-region rejection, ambiguity, bounded fallback, menu-open verification, and export-sanitization regressions.
 - `tests/profile-settings-trigger-fixtures.js` — exact/punctuated/case-normalized profile-settings semantics, route fallback gates, popup-type enforcement, generic-label rejection, ambiguity, and export provenance fixtures.
-- `tests/real-preflight-tests.html` — v1.7.1.4 browser-visible shared trigger/menu/control discovery, progress stages, exact selected removal label, typed-confirmation readiness, one neutral click, and hard zero-destructive-click preflight fixture.
+- `tests/real-preflight-tests.html` — v1.7.1.4 browser-visible shared trigger/menu/control discovery, progress stages, exact selected removal label, one neutral click, and hard zero-destructive-click preflight fixture. Its pure model also retains the exact-name helper used by simulation and inert legacy records; production removal does not use it.
 - `tests/real-removal-session-fixtures.js` — v1.7.1.5 acquisition, heartbeat, timeout, preflight failure/cancel, modal/tab/restart recovery, stale-clear, completed/aborted repair, concurrency, and post-destructive uncertainty fixtures.
 - `tests/membership-presence-fixtures.js` — v1.7.1.6 exact-route, live member-menu removal control, Member Summary, explicit absence, deferred sequencing, and persisted-presence regressions.
 - `tests/removal-readiness-fixtures.js` and `tests/removal-readiness-tests.html` — v1.7.2.1 readiness-stage, explicit-timeout, bounded timing export, delayed content/trigger render, DOM-quiet ordering, and zero-destructive-click fixtures.
@@ -497,11 +503,10 @@ The regression suites can be opened directly in Chrome:
 - `tests/action-tab-visibility-fixtures.js` (also run by `tests/action-tab-focus-tests.html`) — v1.7.2.4 authoritative action-tab visibility semantics: `document.hasFocus() === false` never blocks or triggers recovery, side-panel keyboard focus remains valid, inactive tab/unfocused window/minimized window/hidden or prerendered page fail with exact reasons, route mismatch still fails, page-not-visible recovery stops after one successful reacquisition, and exhaustion stays bounded for genuine repeated visibility failure.
 - `tests/execution-handoff-fixtures.js` (also run by `tests/real-removal-tests.html`) — v1.7.2.5 intent normalization and execution handoff: production REMOVE continues after preflight, preflight-only/legacy/simulation/diagnostic intents stop, explicit intent beats loose legacy flags, worker-restart intent restoration, historical ready records stay inert, double-click single-session guard, Advanced-tools availability matrix, and no typed-name prerequisite in the production flow.
 - `tests/intent-wiring-fixtures.js` (also run by `tests/real-removal-tests.html`) — v1.7.2.6 hard intent regressions: primary Review REMOVE must start `EXPLICIT_REVIEW_REMOVE_BUTTON` at the first persisted boundary, never `PREFLIGHT_ONLY`/`SIMULATION`/`DIAGNOSTIC_ONLY`/`LEGACY_MANUAL_CONFIRMATION`; Advanced preflight-only is the sole `PREFLIGHT_ONLY` origin; fresh REMOVE upgrades healthy commissioning sessions; uncertain/post-destructive/released/stale sessions are never resumed or upgraded.
-- `tests/facebook-confirmation-fixtures.js` (also run by `tests/real-removal-tests.html`) — v1.7.2.7 Facebook confirmation modal semantics: ban/content-deletion option state detection, safe deselection conditions, unknown/ambiguous/missing-confirmation blocking, plain Remove/Confirm acceptance in removal-scoped context, manual-completion observation, and the hard no-confirmation-while-unsafe regression.
-- `tests/removal-reconciliation-fixtures.js` (also run by `tests/real-removal-tests.html`) — v1.7.2.7 reconciliation: canonical terminal removal outcome from member/workflow/action records, executable Removal Queue exclusion, review-model removed counts, record retention, reload persistence, export/history retention, and already-absent handling with zero destructive clicks.
 - `tests/facebook-confirmation-fixtures.js` (also run by `tests/real-removal-tests.html`) — v1.7.2.7 Facebook confirmation modal semantics: ban/content-deletion option state detection, safe deselection conditions, unknown/ambiguous/missing-confirmation blocking, plain Remove/Confirm acceptance in removal-scoped context, the hard no-confirm-while-unsafe regression, and manual-Facebook-confirmation observation.
 - `tests/removal-reconciliation-fixtures.js` (also run by `tests/real-removal-tests.html`) — v1.7.2.7 reconciliation: canonical terminal removal outcome from member/workflow/action records, executable Removal Queue exclusion, review-model removed counts, record retention, reload persistence, export/history retention, and already-absent handling with zero destructive clicks.
 - `tests/manifest-options-fixtures.js` (Node-only) — v1.7.2.6 manifest/Options removal regressions: no `options_page`/`options_ui`, obsolete options files removed, no runtime references to the removed Options surface, and in-app Settings still exposes the durable real-removal preference.
+- `tests/message-handler-fixtures.js` (Node-only) — exact-once registration and handler-branch coverage for content-script and service-worker recon, settings, preflight, action-result, session, diagnostic, and uncertainty-reconciliation messages.
 
 They can also run under Node by defining a Facebook-like `location`, loading `facebook-rules.js` and `classifier.js`, then requiring the applicable fixture and calling its exported `run()` method. The fixtures are synthetic and anonymized.
 

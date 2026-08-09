@@ -490,18 +490,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));
     return true;
   }
-  if(message&&message.type==='REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'){
-    (async()=>{
-      const session=await transact('scanRuns','readonly',(store)=>store.get(message.sessionId));
-      if(!session||session.type!=='real_removal_session'||session.memberKey!==message.memberKey)throw new Error('REAL_REMOVAL_SESSION_NOT_FOUND');
-      if(!realSession.destructiveMayHaveStarted(session))throw new Error('REAL_REMOVAL_SESSION_NOT_UNCERTAIN');
-      if(!Number.isInteger(session.actionTabId))throw new Error('REAL_REMOVAL_ACTION_TAB_MISSING');
-      const response=await chrome.tabs.sendMessage(session.actionTabId,{type:'REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'}).catch(()=>null);
-      if(!response?.ok)throw new Error(response?.error||'Open the member’s Facebook action tab to reconcile this session');
-      return {reconciled:Boolean(response.result?.reconciled),result:response.result?.result||null,reason:response.result?.reason||null};
-    })().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));
-    return true;
-  }
   if(message&&message.type==='ENSURE_REAL_REMOVAL_ACTION_TAB_FOREGROUND'){
     ensureRealRemovalActionTabForeground(message.sessionId,sender.tab?.id)
       .then((result)=>sendResponse({ok:true,result}))

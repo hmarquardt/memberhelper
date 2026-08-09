@@ -7,7 +7,16 @@
   main.innerHTML = '<article><span>Actions for this post by Example Member</span><a aria-label="July 12 at 8:14 PM">3w</a></article>';
   document.body.append(main);
   const cards = MemberAudit.facebookRules.captureActivityCards('2026-08-02T12:00:00.000Z');
-  const domCheck = { name: 'Real DOM capture binds article and timestamp candidates', passed: cards.length === 1 && cards[0].authorshipMarkers.length === 1 && cards[0].timestampCandidates.length >= 2 && cards[0].logicalActivityCardId };
+  const domCheck = {
+    name: 'Real DOM capture binds article and timestamp candidates',
+    passed: cards.length === 1 &&
+      cards[0].authorshipMarkers.length === 1 &&
+      cards[0].authorshipMarkers[0].text === 'Actions for this post by Example Member' &&
+      cards[0].sourceNode?.tagName === 'SPAN' &&
+      cards[0].containerRole === 'article' &&
+      cards[0].timestampCandidates.length === 2 &&
+      Boolean(cards[0].logicalActivityCardId)
+  };
   result.results.push(domCheck); result.passed = result.passed && domCheck.passed;
   document.getElementById('results').textContent = JSON.stringify(result, null, 2); document.body.dataset.passed = String(result.passed);
 </script></body></html>
