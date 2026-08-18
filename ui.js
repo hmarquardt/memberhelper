@@ -527,7 +527,7 @@
   async function beginRealRemoval(member, progressContainer = null, startButton = null, { intent = null } = {}) {
     root.realRemoval.assertSingleTarget([member]);
     const settings = await root.db.getSettings();
-    if (!root.realRemoval.realRemovalEnabled(settings, chrome.runtime.getManifest().version)) throw new Error('Real removal is disabled in Settings');
+    if (!root.realRemoval.gateAllowsIntent(settings, intent)) throw new Error('Real removal is disabled in Settings');
     const canonicalUrl = root.facebookRules.canonicalMemberUrl(member, { id: member.groupKey });
     if (!canonicalUrl) throw new Error('Canonical Facebook member URL is unavailable');
     // The intent is fixed here, at the first persisted boundary, before any
@@ -685,7 +685,7 @@
       member, decision, workflow: activeWorkflow, classification, actions, settings,
       extensionVersion: chrome.runtime.getManifest().version,
       observedIdentity: { groupKey: member?.groupKey, memberId: member?.memberId, displayName: member?.displayName },
-      facebookMemberPresent: true, targetCount: 1
+      facebookMemberPresent: true, targetCount: 1, intent: root.realRemovalSession.INTENTS.PREFLIGHT_ONLY
     });
     const content = modal('Advanced removal tools');
     if (!member) {
@@ -728,7 +728,14 @@
         labelledValue('Started',formatLocalDateTime(activeSession.acquiredAt)),
         labelledValue('Last update',formatRelativeUpdate(activeSession.heartbeatAt))
       );
-      if(activeSession.lifecycleClassification==='DESTRUCTIVE_STATE_UNCERTAIN')sessionSection.append(element('p',{className:'fbga-conflict',text:'A previous real-removal session may have sent a Facebook action. Verify this member’s current group membership before continuing. This session cannot be cleared automatically.'}));
+      if(activeSession.lifecycleClassification==='DESTRUCTIVE_STATE_UNCERTAIN'){
+        sessionSection.append(element('p',{className:'fbga-conflict',text:'A previous real-removal session may have sent a Facebook action. Verify this member’s current group membership before continuing. This session cannot be cleared automatically.'}));
+        sessionSection.append(button('OPEN UNCERTAIN MEMBER — READ-ONLY RECONCILIATION',async()=>{
+          const response=await chrome.runtime.sendMessage({type:'REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION',sessionId:activeSession.sessionId,memberKey:activeSession.memberKey});
+          if(!response?.ok)throw new Error(response?.error||'Could not open read-only reconciliation');
+          setStatus(response.result?.reconciled?'Uncertain removal reconciled from explicit Facebook absence evidence.':'Opened the exact member route for read-only reconciliation. No Facebook action will be sent.');
+        },'fbga-subtle'));
+      }
       else if(activeSession.canClearStale){
         sessionSection.append(element('p',{text:'This session can be safely cleared because no destructive Facebook action was started.'}));
         sessionSection.append(button('CLEAR STALE REAL-REMOVAL SESSION',async()=>{if(!confirm('Clear this stale session?\n\nNo destructive Facebook action was started in this session.'))return;const cleared=await chrome.runtime.sendMessage({type:'CLEAR_STALE_REAL_REMOVAL_SESSION',sessionId:activeSession.sessionId});if(!cleared?.ok)throw new Error(cleared?.error||'Could not clear stale session');await showRemovalConfirmation(queueItem)},'fbga-subtle'));
@@ -751,7 +758,7 @@
     preflightProgress.append(element('p', { text: 'Real preflight has not started.' }));
     let realButton;
     realButton = button('RUN REAL PREFLIGHT ONLY\nNO REMOVAL ACTION', () => beginRealRemoval(member, preflightProgress, realButton, { intent: root.realRemovalSession.INTENTS.PREFLIGHT_ONLY }), 'fbga-danger');
-    realButton.disabled = !realEnabled || !realStartPreflight.allowed;
+    realButton.disabled = !realStartPreflight.allowed;
     commissioningSection.append(realButton, preflightProgress);
     const simulationSection=element('section',{className:'fbga-advanced-section'});
     simulationSection.append(element('h3',{text:'Simulation — no Facebook action'}));
@@ -799,7 +806,7 @@
       if(!freshness.current&&activeSession?.memberKey===member.key&&!activeSession.destructiveActionStarted&&!activeSession.destructiveClickAttempted)await chrome.runtime.sendMessage({type:'RELEASE_REAL_REMOVAL_SESSION',sessionId:activeSession.sessionId,reason:freshness.reasons[0]||'PREFLIGHT_INVALIDATED',releaseSource:'ADVANCED_PREFLIGHT_VIEW'}).catch(()=>null);
     }
     else if (activeStoredSession) renderRealPreflightUpdate({ memberKey: member.key, stage: activeStoredSession.preflightStage, result: activeStoredSession.preflightResult, failureReason: activeStoredSession.preflightFailureReason });
-    if (!realEnabled) content.append(element('p', { text: 'Real removal is disabled. You can inspect Facebook’s member-management controls without taking any destructive action. Enable real member removal in Settings when you are ready.' }));
+    if (!realEnabled) content.append(element('p', { text: 'Real removal is disabled. You can inspect Facebook’s member-management controls and run preflight-only commissioning without taking any destructive action. Production removal remains blocked.' }));
     else if (!realStartPreflight.allowed) content.append(element('p', { className: 'fbga-conflict', text: `Real preflight blocked: ${realStartPreflight.blockingReasons.join(', ')}` }));
   }
 

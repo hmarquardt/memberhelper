@@ -188,12 +188,30 @@
     ]);
     const route = root.facebookRules.groupScopedMemberRouteInfo(location.href);
     const warning = warningText();
-    const pageText = root.realRemoval.clean(document.body?.innerText).slice(0, 30000);
-    const absentText = /(?:is not|isn't|no longer) a member|former member|not in (?:this |the )?group|member not found/i.test(pageText);
+    const renderedPageText = root.realRemoval.clean(document.body?.innerText);
+    const pageText = renderedPageText.slice(0, 30000);
     const expectedName = root.realRemoval.clean(member?.displayName).toLocaleLowerCase();
-    const identityNodes = [...document.querySelectorAll('h1, h2, [role="heading"], a[href*="/user/"]')].filter(visible);
-    const observedName = identityNodes.map(labelOf).find((label) => root.realRemoval.clean(label).toLocaleLowerCase() === expectedName) || null;
-    const observedIdentity = { groupKey: route?.groupKey || null, memberId: route?.memberKey || null, displayName: observedName };
+    const routeIdentityVerified = Boolean(member?.groupKey && member?.memberId && String(route?.groupKey) === String(member.groupKey) && String(route?.memberKey) === String(member.memberId));
+    const identityCandidate=root.realRemoval.selectExactVisibleIdentityCandidate(
+      [...document.querySelectorAll('h1, h2, [role="heading"], a[href*="/user/"], span')].slice(0,10000).map((node)=>({
+        text:node.textContent,elementBacked:true,visible:visible(node),source:node.getAttribute('role')||node.tagName.toLowerCase()
+      })),
+      member?.displayName
+    );
+    const observedName = identityCandidate ? root.realRemoval.clean(identityCandidate.text) : null;
+    const renderedProfileRemoval=root.realRemoval.bindRenderedProfileRemoval({renderedText:renderedPageText,expectedDisplayName:member?.displayName,routeIdentityVerified});
+    const displayNameVerified = Boolean(observedName || renderedProfileRemoval?.identityText);
+    const absenceNeedle = `${expectedName} was removed by an admin`;
+    const elementAbsence = routeIdentityVerified ? root.realRemoval.selectExplicitMemberAbsenceCandidate(
+      [...document.querySelectorAll('[role="main"] [dir="auto"], [role="main"] span, [role="main"] div, body p, body span, body div')]
+        .filter((node) => root.realRemoval.clean(node.textContent).toLocaleLowerCase().includes(absenceNeedle))
+        .slice(0, 20)
+        .map((node) => ({ text:node.innerText || node.textContent, elementBacked:true, visible:visible(node), source:node.getAttribute('role') || node.tagName.toLowerCase() })),
+      { expectedDisplayName:member?.displayName, identityVerified:true, displayNameVerified }
+    ) : null;
+    const absenceText = elementAbsence?.text || renderedProfileRemoval?.absenceText || root.realRemoval.explicitMemberAbsenceText({ text:renderedPageText, expectedDisplayName:member?.displayName, identityVerified:routeIdentityVerified, displayNameVerified });
+    const absentText = Boolean(absenceText);
+    const observedIdentity = { groupKey: route?.groupKey || null, memberId: route?.memberKey || null, displayName: observedName || renderedProfileRemoval?.identityText || null };
     const identity = {
       expectedGroupKey: member?.groupKey || null, expectedMemberId: member?.memberId || null,
       observedGroupKey: observedIdentity.groupKey, observedMemberId: observedIdentity.memberId,
@@ -203,15 +221,16 @@
       .find((node) => /\bmember summary\b/i.test(labelOf(node)));
     const membershipPresence = root.realRemoval.evaluateLiveMembershipPresence({
       identity,
-      memberPage: { explicitlyAbsent: absentText, absenceText: absentText ? pageText.match(/(?:is not|isn't|no longer) a member|member not found/i)?.[0] : null },
+      memberPage: { explicitlyAbsent: absentText, absenceText },
       memberSummary: { currentMemberVerified: Boolean(memberSummaryNode && identity.facebookIdentityVerified), label: labelOf(memberSummaryNode) }
     });
+    const intent = root.realRemovalSession.normalizeIntent(session);
     const preflight = root.realRemoval.buildRealRemovalPreflight({
       member, decision, workflow, classification, actions, settings, extensionVersion: chrome.runtime.getManifest().version,
       observedIdentity, membershipPresence, deferMembershipPresence: !membershipPresence.verified && !membershipPresence.alreadyAbsent,
-      warningText: warning, targetCount: session.requestedTargetCount
+      warningText: warning, targetCount: session.requestedTargetCount, intent
     });
-    return { member, decision, workflow, classification, settings, actions, route, warning, observedIdentity, identity, membershipPresence, preflight };
+    return { member, decision, workflow, classification, settings, actions, route, warning, observedIdentity, identity, membershipPresence, preflight, intent };
   }
 
   function preflightWithMembershipPresence(context, membershipPresence) {
@@ -219,7 +238,7 @@
       member: context.member, decision: context.decision, workflow: context.workflow,
       classification: context.classification, actions: context.actions, settings: context.settings,
       extensionVersion: chrome.runtime.getManifest().version, observedIdentity: context.observedIdentity,
-      membershipPresence, warningText: context.warning, targetCount: context.preflight.targetCount
+      membershipPresence, warningText: context.warning, targetCount: context.preflight.targetCount, intent: context.intent
     });
   }
 
@@ -388,8 +407,16 @@
   // group (for example after the moderator completed Facebook's confirmation
   // modal manually). Missing controls alone never resolve uncertainty.
   async function reconcileUncertainSession(session) {
-    const context = await contextFor(session);
-    if (!context.membershipPresence?.alreadyAbsent) return null;
+    const startedAt=Date.now();
+    let context=null;
+    let attempts=0;
+    do {
+      attempts+=1;
+      context=await contextFor(session);
+      if(context.membershipPresence?.alreadyAbsent)break;
+      if(Date.now()-startedAt>=8000)return null;
+      await wait(250);
+    } while(true);
     const at = new Date().toISOString();
     const source = root.realRemoval.CONFIRMATION_SOURCES.MANUAL_FACEBOOK_CONFIRMATION_OBSERVED;
     const actions = await root.db.getAll('moderationActions');
@@ -426,7 +453,6 @@
     let currentContext = null;
     const makeButton = (text, fn, className = '') => { const button = document.createElement('button'); button.type='button'; button.className=`fbga-button ${className}`; button.textContent=text; button.addEventListener('click',()=>Promise.resolve(fn()).catch(async(error)=>{status.textContent=error.message;if(!session.actionId&&root.realRemovalSession.destructiveMayHaveStarted(session)){await logAction(session,currentContext,root.realRemoval.STATES.UNVERIFIED,{failureReason:error.message,controlDiagnostics:session.controlDiagnostics})}else if(!session.actionId){await persistUnexpectedPreflightFailure(session,error).catch(()=>null);await releaseSession(session,'REAL_PREFLIGHT_ABORTED').catch(()=>null);await notifyActionResult(session,'REAL_PREFLIGHT_ABORTED',{failureReason:error.message,stage:session.preflightStage||root.realRemoval.PREFLIGHT_STAGES.TRIGGER,destructiveClickAttempted:false}).catch(()=>null)}})); return button; };
     const panic = makeButton('CANCEL CURRENT REMOVAL', async()=>{await chrome.runtime.sendMessage({type:'CANCEL_CURRENT_REAL_REMOVAL',reason:'Moderator cancelled current removal'});status.textContent='CURRENT REMOVAL CANCELLED. The durable real-removal preference remains enabled.'},'fbga-danger');
-    actionsNode.append(panic);
     await saveSession(session,{stage:isProduction?root.realRemovalSession.STAGES.AUTO_PREFLIGHT:root.realRemovalSession.STAGES.LOCAL_PREFLIGHT,status:'ACTIVE',intent});
     const context = await contextFor(session);
     currentContext = context;
@@ -438,6 +464,7 @@
       if(reconciled){status.textContent=`RECONCILED. ${session.displayName||'Member'} is no longer in the group. The completed removal was recorded and the local audit state updated.`;return;}
       status.textContent='A previous real-removal action may have been sent. Verify this member’s Facebook membership before continuing. Automatic retry and session clearing are blocked.';return;
     }
+    actionsNode.append(panic);
     if (session.status === root.realRemoval.STATES.STARTED) {
       const bodyText = root.realRemoval.clean(document.body?.innerText).slice(0, 30000);
       const outcome = root.realRemoval.verificationOutcome({ successText: bodyText, memberPresent: context.preflight.facebookMemberPresent, removalControlPresent: null, clickSent: true });

@@ -38,6 +38,10 @@
       cases.push(() => [`${file} registers one runtime message listener`, (source.match(/chrome\.runtime\.onMessage\.addListener/g) || []).length === 1]);
       for (const type of types) cases.push(() => [`${file} handles ${type} exactly once`, handlerCount(source, type) === 1]);
     }
+    cases.push(() => ['Missing uncertain action tab rebind is explicitly read-only',read('service-worker.js').includes("reconciliationMode:'READ_ONLY_RECONCILIATION_REBIND'")&&read('service-worker.js').includes("stage:realSession.STAGES.REAL_ACTION_STATE_UNCERTAIN")]);
+    cases.push(() => { const source=read('real-removal-dom.js');return ['Uncertain reconciliation waits boundedly for late Facebook rendering',source.includes('Date.now()-startedAt>=8000')&&source.includes('await wait(250)')]; });
+    cases.push(() => { const source=read('real-removal-dom.js');const uncertain=source.indexOf("classification===root.realRemovalSession.CLASSIFICATIONS.DESTRUCTIVE_STATE_UNCERTAIN");const append=source.indexOf('actionsNode.append(panic)',uncertain);return ['Uncertain page does not expose misleading cancel control',uncertain>=0&&append>uncertain&&source.slice(uncertain,append).includes('return;')]; });
+    cases.push(() => { const source=read('service-worker.js');return ['Worker recovery, status reads, and acquisition audit persisted action-tab existence',source.includes('async function reconcileMissingRealRemovalActionTabs')&&(source.match(/reconcileMissingRealRemovalActionTabs/g)||[]).length>=4]; });
     const results = cases.map((test) => {
       try {
         const [name, passed] = test();

@@ -22,6 +22,65 @@
     return settings.realRemovalEnabled === true;
   }
 
+  function explicitMemberAbsenceText({ text = '', expectedDisplayName = '', identityVerified = false, displayNameVerified = false } = {}) {
+    const rendered = clean(text);
+    const bounded = rendered.slice(0, 30000);
+    const established = bounded.match(/\b(?:former member|no longer a member|not in (?:this |the )?group|member not found)\b/i);
+    if (established) return established[0];
+    if (identityVerified !== true || !clean(expectedDisplayName)) return null;
+    const escapedName = clean(expectedDisplayName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Search all rendered text only for the exact expected-name phrase. This
+    // handles React splitting one visible sentence across nested spans without
+    // accepting generic page-wide absence/unavailable wording.
+    const removedByAdmin = rendered.match(new RegExp(`\\b${escapedName}\\s+was removed by an admin(?:\\s+on\\s+[A-Za-z]+\\s+\\d{1,2},\\s+\\d{4})?`, 'i'));
+    if (removedByAdmin) return removedByAdmin[0];
+    if (displayNameVerified !== true) return null;
+    const firstName=clean(expectedDisplayName).split(/\s+/)[0] || '';
+    if (!firstName || firstName.length < 2) return null;
+    const escapedFirstName=firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const firstNameRemoval=rendered.match(new RegExp(`\\b${escapedFirstName}\\s+was removed by an admin(?:\\s+on\\s+[A-Za-z]+\\s+\\d{1,2},\\s+\\d{4})?`, 'i'));
+    return firstNameRemoval?.[0] || null;
+  }
+
+  function selectExplicitMemberAbsenceCandidate(candidates = [], context = {}) {
+    for (const candidate of candidates) {
+      const text = clean(candidate?.text);
+      if (candidate?.elementBacked !== true || candidate?.visible !== true || !text || text.length > 320) continue;
+      const match = explicitMemberAbsenceText({ text, ...context });
+      if (match) return { text:match, provenance:'VISIBLE_ELEMENT', source:candidate.source || null };
+    }
+    return null;
+  }
+
+  function selectExactVisibleIdentityCandidate(candidates = [], expectedDisplayName = '') {
+    const expected=clean(expectedDisplayName).toLocaleLowerCase();
+    if (!expected) return null;
+    return candidates.find((candidate) => candidate?.elementBacked === true && candidate?.visible === true && clean(candidate.text).toLocaleLowerCase() === expected) || null;
+  }
+
+  function bindRenderedProfileRemoval({ renderedText = '', expectedDisplayName = '', routeIdentityVerified = false } = {}) {
+    if (routeIdentityVerified !== true) return null;
+    const rendered=clean(renderedText);
+    const expected=clean(expectedDisplayName);
+    const firstName=expected.split(/\s+/)[0] || '';
+    if (!rendered || !expected || firstName.length < 2) return null;
+    const lower=rendered.toLocaleLowerCase();
+    const nameIndex=lower.indexOf(expected.toLocaleLowerCase());
+    const phrase=`${firstName} was removed by an admin`.toLocaleLowerCase();
+    const removalIndex=lower.indexOf(phrase,nameIndex < 0 ? 0 : nameIndex);
+    if (nameIndex < 0 || removalIndex < nameIndex || removalIndex-nameIndex > 320) return null;
+    const window=rendered.slice(removalIndex,removalIndex+160);
+    const absenceText=explicitMemberAbsenceText({text:window,expectedDisplayName:expected,identityVerified:true,displayNameVerified:true});
+    return absenceText ? { absenceText, identityText:expected, distance:removalIndex-nameIndex, provenance:'EXACT_ROUTE_RENDERED_PROFILE_WINDOW' } : null;
+  }
+
+  // Commissioning may exercise the complete discovery/preflight path while
+  // the durable production gate remains off. This exception is intentionally
+  // exact: no other intent can acquire a session with the gate disabled.
+  function gateAllowsIntent(settings = {}, intent = null) {
+    return realRemovalEnabled(settings) || intent === 'PREFLIGHT_ONLY';
+  }
+
   function enableGate(settings = {}, confirmation, version = '1.7.2.7', now = new Date().toISOString()) {
     if (clean(confirmation) !== 'ENABLE REAL REMOVAL') throw new Error('REAL_REMOVAL_ENABLE_CONFIRMATION_REQUIRED');
     return { ...settings, key: 'global', realRemovalEnabled: true, realRemovalEnabledAt:settings.realRemovalEnabledAt||now, realRemovalAcknowledgedVersion: version, updatedAt: now };
@@ -105,12 +164,12 @@
     return { verified: false, status: 'MEMBER_PRESENCE_UNVERIFIED', evidence, strongestEvidence: null, alreadyAbsent: false };
   }
 
-  function buildRealRemovalPreflight({ member, decision, workflow, classification, actions = [], settings = {}, extensionVersion = '1.7.2.7', observedIdentity = {}, facebookMemberPresent = null, membershipPresence = null, deferMembershipPresence = false, warningText = '', targetCount = 1 } = {}) {
+  function buildRealRemovalPreflight({ member, decision, workflow, classification, actions = [], settings = {}, extensionVersion = '1.7.2.7', observedIdentity = {}, facebookMemberPresent = null, membershipPresence = null, deferMembershipPresence = false, warningText = '', targetCount = 1, intent = null } = {}) {
     const local = root.removalWorkflow.buildRemovalPreflight(member, decision, workflow, actions, classification);
     // A completed simulation is intentionally not an idempotency block for a
     // separately gated real action. Real-action history is checked below.
     const blockingReasons = local.blockingReasons.filter((reason) => reason !== 'DUPLICATE_ACTION');
-    if (!realRemovalEnabled(settings, extensionVersion)) blockingReasons.push('REAL_REMOVAL_DISABLED');
+    if (!gateAllowsIntent(settings, intent)) blockingReasons.push('REAL_REMOVAL_DISABLED');
     if (targetCount !== 1) blockingReasons.push('SINGLE_TARGET_REQUIRED');
     const expected = local.identity;
     const facebookGroupVerified = Boolean(expected.expectedGroupKey && observedIdentity.groupKey === expected.expectedGroupKey);
@@ -129,7 +188,7 @@
     if (warningOrChallengeDetected) blockingReasons.push('FACEBOOK_SAFETY_STOP');
     if (actions.some((action) => action.memberKey === member?.key && ['REAL_REMOVE_CONFIRMED', 'REAL_REMOVE_UNVERIFIED'].includes(action.result))) blockingReasons.push('REAL_ACTION_ALREADY_ATTEMPTED');
     if ([STATES.STARTED, STATES.CONFIRMED, STATES.UNVERIFIED].includes(workflow?.removalWorkflowState)) blockingReasons.push('REAL_ACTION_ALREADY_ATTEMPTED');
-    return { ...local, allowed: blockingReasons.length === 0, blockingReasons: [...new Set(blockingReasons)], expectedIdentity: expected, observedIdentity, facebookMemberPresent: normalizedPresence.verified ? true : normalizedPresence.alreadyAbsent ? false : null, membershipPresence: normalizedPresence, membershipPresenceDeferred: deferMembershipPresence === true, facebookIdentityVerified, facebookGroupVerified, warningOrChallengeDetected, targetCount, preflightAt: new Date().toISOString(), safetyMode: SAFETY_MODES.REAL };
+    return { ...local, allowed: blockingReasons.length === 0, blockingReasons: [...new Set(blockingReasons)], expectedIdentity: expected, observedIdentity, facebookMemberPresent: normalizedPresence.verified ? true : normalizedPresence.alreadyAbsent ? false : null, membershipPresence: normalizedPresence, membershipPresenceDeferred: deferMembershipPresence === true, facebookIdentityVerified, facebookGroupVerified, warningOrChallengeDetected, targetCount, intent, preflightAt: new Date().toISOString(), safetyMode: realRemovalEnabled(settings) ? SAFETY_MODES.REAL : SAFETY_MODES.DRY };
   }
 
   function buildLivePreflightResult({ localPreflight = null, discovery = null, preflightId = null, member = null, startedAt = null, completedAt = new Date().toISOString() } = {}) {
@@ -176,7 +235,7 @@
   function preflightStillCurrent(record, { member, decision, settings, extensionVersion = '1.7.2.7' } = {}) {
     const reasons = [];
     if (!record?.allowed || record?.result !== PREFLIGHT_STAGES.READY) reasons.push('PREFLIGHT_NOT_READY');
-    if (!realRemovalEnabled(settings, extensionVersion)) reasons.push('REAL_REMOVAL_DISABLED');
+    if (!gateAllowsIntent(settings, record?.intent)) reasons.push('REAL_REMOVAL_DISABLED');
     if (record?.memberKey !== member?.key || String(record?.memberId) !== String(member?.memberId) || String(record?.groupKey) !== String(member?.groupKey)) reasons.push('IDENTITY_CHANGED');
     if (member?.eligibilityClassification !== 'ELIGIBLE' || member?.activityReconState !== 'INACTIVE_CANDIDATE') reasons.push('CLASSIFICATION_CHANGED');
     if (decision?.decision !== 'WOULD_REMOVE') reasons.push('HUMAN_WOULD_REMOVE_REQUIRED');
@@ -305,5 +364,5 @@
     };
   }
 
-  root.realRemoval = { SAFETY_MODES, STATES, PREFLIGHT_STAGES, REAL_REMOVAL_INTENTS, CONFIRMATION_VERDICTS, CONFIRMATION_SOURCES, clean, realRemovalEnabled, enableGate, disableGate, settingsAfterAuditReset, evaluateOneClickRemovalIntent, buildRealRemovalSessionRequest, assessRemovalControl, assessConfirmationDialog, assessConfirmationOption, classifyConfirmationOptionSemantic, evaluateFacebookConfirmationSurface, evaluateLiveMembershipPresence, buildRealRemovalPreflight, buildLivePreflightResult, preflightStillCurrent, verificationOutcome, assertSingleTarget, WARNING };
+  root.realRemoval = { SAFETY_MODES, STATES, PREFLIGHT_STAGES, REAL_REMOVAL_INTENTS, CONFIRMATION_VERDICTS, CONFIRMATION_SOURCES, clean, realRemovalEnabled, explicitMemberAbsenceText, selectExplicitMemberAbsenceCandidate, selectExactVisibleIdentityCandidate, bindRenderedProfileRemoval, gateAllowsIntent, enableGate, disableGate, settingsAfterAuditReset, evaluateOneClickRemovalIntent, buildRealRemovalSessionRequest, assessRemovalControl, assessConfirmationDialog, assessConfirmationOption, classifyConfirmationOptionSemantic, evaluateFacebookConfirmationSurface, evaluateLiveMembershipPresence, buildRealRemovalPreflight, buildLivePreflightResult, preflightStillCurrent, verificationOutcome, assertSingleTarget, WARNING };
 })();

@@ -144,6 +144,12 @@
     return { ...value, activeLock:true, stage:STAGES.REAL_ACTION_STATE_UNCERTAIN, status:'REAL_ACTION_STATE_UNCERTAIN', stopReason:reason || value.stopReason || null, updatedAt:now, heartbeatAt:now };
   }
 
+  function afterActionTabClosed(session, now = new Date().toISOString()) {
+    return destructiveMayHaveStarted(session)
+      ? markUncertain(session,'ACTION_TAB_CLOSED_AFTER_DESTRUCTIVE_START',now)
+      : release(heartbeat(session,STAGES.ABORTED,{status:'REAL_REMOVE_ABORTED',stopReason:'ACTION_TAB_CLOSED'},now),'ACTION_TAB_CLOSED',now,'ACTION_TAB_CLOSED');
+  }
+
   function canClearStale(session, now = new Date().toISOString()) {
     const state = classify(session, now);
     return !destructiveMayHaveStarted(state.session) && [CLASSIFICATIONS.STALE_PRE_DESTRUCTIVE,CLASSIFICATIONS.COMPLETED_BUT_NOT_RELEASED,CLASSIFICATIONS.ABORTED_BUT_NOT_RELEASED].includes(state.classification);
@@ -173,5 +179,5 @@
     return release(interrupted,'SERVICE_WORKER_RESTART_PRE_DESTRUCTIVE',now,'SERVICE_WORKER_RECOVERY');
   }
 
-  root.realRemovalSession={PRE_DESTRUCTIVE_SESSION_TTL_MS,PREFLIGHT_TTL_MS,STAGES,CLASSIFICATIONS,NON_DESTRUCTIVE_TERMINAL,INTENTS,normalizeIntent,readyHandoff,canOpenAdvancedTools,resolveProductionResume,normalize,classify,heartbeat,release,markUncertain,canClearStale,reconcileForAcquisition,recoverAfterRestart,destructiveMayHaveStarted};
+  root.realRemovalSession={PRE_DESTRUCTIVE_SESSION_TTL_MS,PREFLIGHT_TTL_MS,STAGES,CLASSIFICATIONS,NON_DESTRUCTIVE_TERMINAL,INTENTS,normalizeIntent,readyHandoff,canOpenAdvancedTools,resolveProductionResume,normalize,classify,heartbeat,release,markUncertain,afterActionTabClosed,canClearStale,reconcileForAcquisition,recoverAfterRestart,destructiveMayHaveStarted};
 })();

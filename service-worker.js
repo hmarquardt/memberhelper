@@ -179,7 +179,21 @@ function publicRealSession(session, now = new Date().toISOString()) {
   };
 }
 
+async function reconcileMissingRealRemovalActionTabs(now = new Date().toISOString()) {
+  const runs=await transact('scanRuns','readonly',(store)=>store.getAll());
+  const sessions=runs.filter((run)=>run.type==='real_removal_session'&&realSession.classify(run,now).classification!==realSession.CLASSIFICATIONS.RELEASED&&Number.isInteger(run.actionTabId));
+  let repaired=0;
+  for(const session of sessions){
+    const tab=await chrome.tabs.get(session.actionTabId).catch(()=>null);
+    if(tab)continue;
+    await putRealSession(realSession.afterActionTabClosed(session,now));
+    repaired+=1;
+  }
+  return repaired;
+}
+
 async function reconcileRealSessionsForAcquisition(now = new Date().toISOString()) {
+  await reconcileMissingRealRemovalActionTabs(now);
   const runs = await transact('scanRuns','readonly',(store)=>store.getAll());
   const sessions = runs.filter((run)=>run.type==='real_removal_session');
   const reconciliation = realSession.reconcileForAcquisition(sessions,now);
@@ -214,6 +228,7 @@ async function updateRealSessionLifecycle(sessionId, stage, updates = {}, sender
 }
 
 async function recoverRealSessionsAfterWorkerStart() {
+  await reconcileMissingRealRemovalActionTabs();
   const runs = await transact('scanRuns','readonly',(store)=>store.getAll());
   const sessions = runs.filter((run)=>run.type==='real_removal_session' && realSession.classify(run).classification!==realSession.CLASSIFICATIONS.RELEASED);
   for (const session of sessions) {
@@ -225,7 +240,7 @@ async function recoverRealSessionsAfterWorkerStart() {
     const token=session.preflightAuthorization||{};
     const reconAt=member?.activityRecon?.completedAt||member?.activityInspection?.completedAt||member?.updatedAt||null;
     let invalidReason=null;
-    if(settings?.realRemovalEnabled!==true) invalidReason='FEATURE_GATE_DISABLED';
+    if(!realRemoval.gateAllowsIntent(settings,realSession.normalizeIntent(session))) invalidReason='FEATURE_GATE_DISABLED';
     else if(member?.key!==session.memberKey||String(member?.memberId)!==String(session.memberId)||String(member?.groupKey)!==String(session.groupKey)) invalidReason='IDENTITY_INVALIDATED';
     else if(member?.eligibilityClassification!=='ELIGIBLE'||member?.activityReconState!=='INACTIVE_CANDIDATE') invalidReason='CLASSIFICATION_CHANGED';
     else if(decision?.decision!=='WOULD_REMOVE') invalidReason='DECISION_CHANGED';
@@ -347,7 +362,8 @@ async function startRealRemovalSession(session, requestedUrl, senderTab) {
     reconcileRealSessionsForAcquisition()
   ]);
   const runs = reconciliation.runs;
-  if (settings?.realRemovalEnabled !== true) throw new Error('Real removal is disabled');
+  const intent = realSession.normalizeIntent(session);
+  if (!realRemoval.gateAllowsIntent(settings, intent)) throw new Error('Real removal is disabled');
   if (!reconciliation.allowed) {
     const error = new Error('Another real-removal session is already active');
     error.activeSession = reconciliation.blockingSession;
@@ -483,10 +499,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const session=await transact('scanRuns','readonly',(store)=>store.get(message.sessionId));
       if(!session||session.type!=='real_removal_session'||session.memberKey!==message.memberKey)throw new Error('REAL_REMOVAL_SESSION_NOT_FOUND');
       if(!realSession.destructiveMayHaveStarted(session))throw new Error('REAL_REMOVAL_SESSION_NOT_UNCERTAIN');
-      if(!Number.isInteger(session.actionTabId))throw new Error('REAL_REMOVAL_ACTION_TAB_MISSING');
-      const response=await chrome.tabs.sendMessage(session.actionTabId,{type:'REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'}).catch(()=>null);
-      if(!response?.ok)throw new Error(response?.error||'Open the member’s Facebook action tab to reconcile this session');
-      return {reconciled:Boolean(response.result?.reconciled),result:response.result?.result||null,reason:response.result?.reason||null};
+      const response=Number.isInteger(session.actionTabId)
+        ? await chrome.tabs.sendMessage(session.actionTabId,{type:'REAL_REMOVAL_RECONCILE_UNCERTAIN_SESSION'}).catch(()=>null)
+        : null;
+      if(response?.ok)return {reconciled:Boolean(response.result?.reconciled),result:response.result?.result||null,reason:response.result?.reason||null,opened:false};
+      // The original action tab may have been closed days ago. Rebind only
+      // this already-uncertain session to a fresh exact member route. The
+      // content path classifies/reconciles absence and cannot resume execution.
+      const url=`https://www.facebook.com/groups/${encodeURIComponent(session.groupKey)}/user/${encodeURIComponent(session.memberId)}/`;
+      const tab=await chrome.tabs.create({url:'about:blank',active:true,openerTabId:sender.tab?.id});
+      const now=new Date().toISOString();
+      await putRealSession({...session,actionTabId:tab.id,actionWindowId:tab.windowId,ownerTabId:null,ownerWindowId:tab.windowId,stage:realSession.STAGES.REAL_ACTION_STATE_UNCERTAIN,status:'REAL_ACTION_STATE_UNCERTAIN',updatedAt:now,heartbeatAt:now,reconciliationReboundAt:now,reconciliationMode:'READ_ONLY_RECONCILIATION_REBIND'});
+      await chrome.tabs.update(tab.id,{url,active:true});
+      await chrome.windows.update(tab.windowId,{focused:true});
+      return {reconciled:false,result:null,reason:'READ_ONLY_RECONCILIATION_OPENED',opened:true,tabId:tab.id};
     })().then((result)=>sendResponse({ok:true,result})).catch((error)=>sendResponse({ok:false,error:error.message}));
     return true;
   }
@@ -550,6 +576,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === 'GET_REAL_REMOVAL_SESSION_STATUS') {
     (async()=>{
       if(realSessionStartupRecoveryPromise)await realSessionStartupRecoveryPromise;
+      await reconcileMissingRealRemovalActionTabs();
       const runs=await transact('scanRuns','readonly',(store)=>store.getAll());
       const sessions=runs.filter((run)=>run.type==='real_removal_session').map((run)=>publicRealSession(run)).sort((a,b)=>String(b.acquiredAt||'').localeCompare(String(a.acquiredAt||'')));
       const active=sessions.find((item)=>item.lifecycleClassification!==realSession.CLASSIFICATIONS.RELEASED)||null;
@@ -668,9 +695,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       await transact('scanRuns','readwrite',(store)=>store.put({...session,controlTabId:session.controlTabId===tabId?null:session.controlTabId,ownerTabId:session.ownerTabId===tabId?null:session.ownerTabId,controlUiDisconnectedAt:new Date().toISOString(),updatedAt:new Date().toISOString()}));
       return;
     }
-    const updated=realSession.destructiveMayHaveStarted(session)
-      ? realSession.markUncertain(session,'ACTION_TAB_CLOSED_AFTER_DESTRUCTIVE_START')
-      : realSession.release(realSession.heartbeat(session,realSession.STAGES.ABORTED,{status:'REAL_REMOVE_ABORTED',stopReason:'ACTION_TAB_CLOSED'}),'ACTION_TAB_CLOSED',new Date().toISOString(),'ACTION_TAB_CLOSED');
+    const updated=realSession.afterActionTabClosed(session);
     await putRealSession(updated);
   })().catch(()=>{});
 });
